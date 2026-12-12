@@ -24,6 +24,7 @@ def mint_dev_token(
     audience: str,
     issuer: str,
     ttl_seconds: int,
+    roles: list[str] | None = None,
 ) -> str:
     now = int(time.time())
     header = {"alg": "HS256", "typ": "JWT"}
@@ -37,6 +38,8 @@ def mint_dev_token(
         "exp": now + ttl_seconds,
         "jti": str(uuid.uuid4()),
     }
+    if roles:
+        payload["roles"] = roles
     signing_input = (
         f"{_b64url(json.dumps(header, separators=(',', ':')).encode())}."
         f"{_b64url(json.dumps(payload, separators=(',', ':')).encode())}"
@@ -64,6 +67,13 @@ def main() -> None:
         help="JWT issuer",
     )
     parser.add_argument("--ttl", type=int, default=3600, help="Token lifetime in seconds")
+    parser.add_argument(
+        "--role",
+        action="append",
+        default=[],
+        dest="roles",
+        help="App registration role claim (repeatable)",
+    )
     args = parser.parse_args()
 
     print(
@@ -73,6 +83,7 @@ def main() -> None:
             audience=args.aud,
             issuer=args.iss,
             ttl_seconds=args.ttl,
+            roles=args.roles,
         )
     )
 

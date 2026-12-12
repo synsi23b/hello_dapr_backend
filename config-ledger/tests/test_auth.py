@@ -9,7 +9,7 @@ from fastapi import HTTPException
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app.auth import TokenVerifier, extract_actor  # noqa: E402
+from app.auth import AuthenticatedActor, Authenticator, require_roles  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location(
     "dev_token", Path(__file__).resolve().parents[2] / "scripts" / "dev-token.py"
@@ -28,14 +28,14 @@ class TestJwtAuth(unittest.TestCase):
             issuer="https://dev-local-issuer",
             ttl_seconds=300,
         )
-        verifier = TokenVerifier(
+        auth = Authenticator(
             mode="local",
             dev_secret=secret,
             audience="hello-dapr-backend",
             issuer="https://dev-local-issuer",
         )
-        claims = verifier.verify(token)
-        self.assertEqual(extract_actor(claims), "alice@example.com")
+        identity = auth.authenticate(token)
+        self.assertEqual(identity, AuthenticatedActor(actor="alice@example.com", roles=()))
 
     def test_expired_or_wrong_secret_rejected(self) -> None:
         token = mint_dev_token(
@@ -45,24 +45,52 @@ class TestJwtAuth(unittest.TestCase):
             issuer="https://dev-local-issuer",
             ttl_seconds=-10,
         )
-        verifier = TokenVerifier(
+        auth = Authenticator(
             mode="local",
             dev_secret="secret-a-32-bytes-long-minimum!!",
             audience="hello-dapr-backend",
             issuer="https://dev-local-issuer",
         )
         with self.assertRaises(HTTPException) as ctx:
-            verifier.verify(token)
+            auth.authenticate(token)
         self.assertEqual(ctx.exception.status_code, 401)
 
-        bad_sig_verifier = TokenVerifier(
+        bad_sig_auth = Authenticator(
             mode="local",
             dev_secret="secret-b-32-bytes-long-minimum!!",
             audience="hello-dapr-backend",
             issuer="https://dev-local-issuer",
         )
         with self.assertRaises(HTTPException):
-            bad_sig_verifier.verify(token)
+            bad_sig_auth.authenticate(token)
+
+    def test_roles_claim_extracted_and_require_roles_enforced(self) -> None:
+        secret = "test-secret-key-at-least-32-bytes!!"
+        token = mint_dev_token(
+            actor="alice@example.com",
+            secret=secret,
+            audience="hello-dapr-backend",
+            issuer="https://dev-local-issuer",
+            ttl_seconds=300,
+            roles=["Config.Admin", "Config.Reader"],
+        )
+        auth = Authenticator(
+            mode="local",
+            dev_secret=secret,
+            audience="hello-dapr-backend",
+            issuer="https://dev-local-issuer",
+        )
+        identity = auth.authenticate(token)
+        self.assertEqual(identity.actor, "alice@example.com")
+        self.assertEqual(identity.roles, ("Config.Admin", "Config.Reader"))
+
+        checker_ok = require_roles("Config.Admin")
+        self.assertEqual(checker_ok(identity), identity)
+
+        checker_denied = require_roles("Config.Writer")
+        with self.assertRaises(HTTPException) as ctx:
+            checker_denied(identity)
+        self.assertEqual(ctx.exception.status_code, 403)
 
 
 if __name__ == "__main__":

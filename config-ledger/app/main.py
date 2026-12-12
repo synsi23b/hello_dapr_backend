@@ -9,7 +9,7 @@ from fastapi import Depends, FastAPI, HTTPException, status
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, Field
 
-from app.auth import get_current_actor, get_verifier
+from app.auth import AuthenticatedActor, Authenticator, get_current_actor
 from app.ledger import ConcurrentWriteError, DaprEventPublisher, TypedLedger
 from app.models import AppConfig, ConfigSummary, LedgerEntry, VerifiedLedgerEntry
 from app.signing import create_signer
@@ -49,12 +49,13 @@ async def lifespan(app: FastAPI):
         topic_name="config-changed",
     )
     await ledger.ensure_indexes()
-    get_verifier()
+    authenticator = Authenticator.from_env()
 
     retry_task = asyncio.create_task(_publish_retry_loop(ledger, retry_interval))
 
     app.state.mongo_client = client
     app.state.ledger = ledger
+    app.state.authenticator = authenticator
     app.state.signer = signer
     try:
         yield
@@ -88,17 +89,17 @@ async def health():
 
 
 @app.get("/configs", response_model=list[ConfigSummary[AppConfig]])
-async def list_configs(_actor: str = Depends(get_current_actor)):
+async def list_configs(_actor: AuthenticatedActor = Depends(get_current_actor)):
     return await _get_ledger().list_configs()
 
 
 @app.get("/configs/verify", response_model=list[ConfigSummary[AppConfig]])
-async def verify_all_configs(_actor: str = Depends(get_current_actor)):
+async def verify_all_configs(_actor: AuthenticatedActor = Depends(get_current_actor)):
     return await _get_ledger().verify_all()
 
 
 @app.get("/configs/{key}")
-async def get_latest_config(key: str, _actor: str = Depends(get_current_actor)):
+async def get_latest_config(key: str, _actor: AuthenticatedActor = Depends(get_current_actor)):
     latest = await _get_ledger().get_latest(key)
     if latest is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Config key {key!r} not found")
@@ -106,7 +107,7 @@ async def get_latest_config(key: str, _actor: str = Depends(get_current_actor)):
 
 
 @app.get("/configs/{key}/history")
-async def get_config_history(key: str, _actor: str = Depends(get_current_actor)):
+async def get_config_history(key: str, _actor: AuthenticatedActor = Depends(get_current_actor)):
     history = await _get_ledger().get_history(key)
     if not history:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Config key {key!r} not found")
@@ -114,7 +115,7 @@ async def get_config_history(key: str, _actor: str = Depends(get_current_actor))
 
 
 @app.get("/configs/{key}/verify", response_model=list[VerifiedLedgerEntry[AppConfig]])
-async def verify_config_key(key: str, _actor: str = Depends(get_current_actor)):
+async def verify_config_key(key: str, _actor: AuthenticatedActor = Depends(get_current_actor)):
     verified = await _get_ledger().verify_key(key)
     if not verified:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Config key {key!r} not found")
@@ -125,10 +126,10 @@ async def verify_config_key(key: str, _actor: str = Depends(get_current_actor)):
 async def append_config(
     key: str,
     body: WriteConfigRequest,
-    actor: str = Depends(get_current_actor),
+    auth: AuthenticatedActor = Depends(get_current_actor),
 ):
     try:
-        return await _get_ledger().append(key=key, value=body.value, actor=actor, notes=body.notes)
+        return await _get_ledger().append(key=key, value=body.value, actor=auth.actor, notes=body.notes)
     except ConcurrentWriteError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except ValueError as exc:
