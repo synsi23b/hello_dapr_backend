@@ -205,8 +205,10 @@ class TypedLedger(Generic[TConfig]):
                 reasons.append("prev_hash_mismatch")
 
             raw_value = doc.get("value")
+            canonical_value: dict[str, Any] = raw_value if isinstance(raw_value, dict) else {}
             try:
-                self._config_model.model_validate(raw_value)
+                validated_val = self._config_model.model_validate(raw_value)
+                canonical_value = validated_val.model_dump(mode="json")
             except ValidationError:
                 reasons.append("schema_violation")
 
@@ -218,7 +220,7 @@ class TypedLedger(Generic[TConfig]):
             raw = canonical_payload_bytes(
                 key=doc["key"],
                 version=doc["version"],
-                value=raw_value if isinstance(raw_value, dict) else {},
+                value=canonical_value,
                 notes=raw_notes if isinstance(raw_notes, str) else "",
                 actor=doc["actor"],
                 timestamp_iso=ts_iso,

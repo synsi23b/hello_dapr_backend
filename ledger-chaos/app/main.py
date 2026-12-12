@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -175,7 +176,7 @@ async def _ensure_snapshot(key: str, version: int) -> dict[str, Any]:
     if existing is None:
         clean_doc = dict(doc)
         clean_doc.pop("_id", None)
-        await state.set(snap_key, clean_doc)
+        await state.set(snap_key, {"raw_json": json.dumps(clean_doc)})
 
         index: list[dict[str, Any]] = (await state.get(SNAPSHOTS_INDEX_KEY)) or []
         if not any(item["key"] == key and item["version"] == version for item in index):
@@ -188,7 +189,7 @@ async def _ensure_snapshot(key: str, version: int) -> dict[str, Any]:
             )
             await state.set(SNAPSHOTS_INDEX_KEY, index)
         return clean_doc
-    return existing
+    return json.loads(existing["raw_json"]) if isinstance(existing, dict) and "raw_json" in existing else existing
 
 
 @app.post("/chaos/tamper-value")
@@ -234,12 +235,17 @@ async def tamper_chain(req: TamperChainRequest):
 async def revert_entry(req: RevertRequest):
     state: DaprStateClient = app.state.state
     snap_key = _snapshot_key(req.key, req.version)
-    original = await state.get(snap_key)
-    if original is None:
+    snap_payload = await state.get(snap_key)
+    if snap_payload is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"No TamperSnapshot found for {req.key!r} v{req.version}",
         )
+    original = (
+        json.loads(snap_payload["raw_json"])
+        if isinstance(snap_payload, dict) and "raw_json" in snap_payload
+        else snap_payload
+    )
 
     await app.state.collection.replace_one(
         {"key": req.key, "version": req.version},

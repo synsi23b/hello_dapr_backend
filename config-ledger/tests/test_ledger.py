@@ -185,6 +185,12 @@ class TestTypedLedgerAndSigning(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(broken_chain[0].status, "tampered")
             self.assertTrue(any("v2:prev_hash_mismatch" in r for r in broken_chain[0].tamper_reasons))
 
+            # Revert v2 prev_hash and simulate Go/Dapr JSON round-trip turning 100.0 -> 100
+            col.docs[1]["prev_hash"] = v1.entry_hash
+            col.docs[0]["value"] = {**col.docs[0]["value"], "rate_limit_rps": 100}
+            reverted_summaries = await ledger.list_configs()
+            self.assertEqual(reverted_summaries[0].status, "valid")
+
     async def test_concurrent_write_bounces_without_publishing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             signer = LocalSigner(Path(tmp) / "signing.pem")
