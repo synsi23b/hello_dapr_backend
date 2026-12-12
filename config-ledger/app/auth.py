@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import base64
+import binascii
+import json
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 import jwt
@@ -18,7 +21,7 @@ class AuthenticatedActor:
 
 
 class Authenticator:
-    """Verifies Bearer JWTs (local HS256 or Azure Entra ID RS256 JWKS) and resolves the Actor."""
+    """Verifies Bearer JWTs (AKS/local) or ACA Easy Auth headers and resolves AuthenticatedActor."""
 
     def __init__(
         self,
@@ -28,11 +31,13 @@ class Authenticator:
         audience: str = "hello-dapr-backend",
         issuer: str = "https://dev-local-issuer",
         tenant_id: str | None = None,
+        trust_easy_auth: bool = False,
     ) -> None:
         self.mode = mode.strip().lower()
         self.dev_secret = dev_secret
         self.audience = audience
         self.issuer = issuer
+        self.trust_easy_auth = trust_easy_auth
         self._jwks_client: jwt.PyJWKClient | None = None
 
         if self.mode == "entra":
@@ -42,13 +47,20 @@ class Authenticator:
             self._jwks_client = jwt.PyJWKClient(jwks_url, cache_keys=True)
             if issuer == "https://dev-local-issuer":
                 self.issuer = f"https://login.microsoftonline.com/{tenant_id}/v2.0"
-        elif self.mode != "local":
-            raise ValueError(f"Unsupported AUTH_MODE: {mode!r} (expected 'local' or 'entra')")
+        elif self.mode not in ("local", "easyauth"):
+            raise ValueError(
+                f"Unsupported AUTH_MODE: {mode!r} (expected 'local', 'entra', or 'easyauth')"
+            )
 
     @classmethod
     def from_env(cls) -> Authenticator:
-        mode = os.getenv("AUTH_MODE", "local")
-        if mode.strip().lower() == "entra":
+        mode = os.getenv("AUTH_MODE", "local").strip().lower()
+        trust_easy_auth = os.getenv("TRUST_EASY_AUTH", "false").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        if mode == "entra":
             tenant_id = os.environ["ENTRA_TENANT_ID"]
             return cls(
                 mode="entra",
@@ -58,12 +70,16 @@ class Authenticator:
                     "ENTRA_ISSUER",
                     f"https://login.microsoftonline.com/{tenant_id}/v2.0",
                 ),
+                trust_easy_auth=trust_easy_auth,
             )
+        if mode == "easyauth":
+            return cls(mode="easyauth", trust_easy_auth=True)
         return cls(
             mode="local",
             dev_secret=os.getenv("DEV_JWT_SECRET", "dev-local-secret-change-me-32-bytes!"),
             audience=os.getenv("DEV_JWT_AUDIENCE", "hello-dapr-backend"),
             issuer=os.getenv("DEV_JWT_ISSUER", "https://dev-local-issuer"),
+            trust_easy_auth=trust_easy_auth,
         )
 
     def authenticate(self, token: str) -> AuthenticatedActor:
@@ -115,19 +131,127 @@ class Authenticator:
 
         return AuthenticatedActor(actor=actor, roles=roles)
 
+    @staticmethod
+    def _parse_easy_auth_principal(encoded: str) -> AuthenticatedActor:
+        try:
+            padded = encoded.strip() + "=" * (-len(encoded.strip()) % 4)
+            payload = json.loads(base64.b64decode(padded).decode("utf-8"))
+        except (binascii.Error, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=f"Invalid X-MS-CLIENT-PRINCIPAL header: {exc}",
+            ) from exc
+
+        claims_list = payload.get("claims") if isinstance(payload, dict) else None
+        if not isinstance(claims_list, list):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="X-MS-CLIENT-PRINCIPAL missing claims list",
+            )
+
+        name_typ = payload.get("name_typ")
+        role_typ = payload.get("role_typ")
+        actor_keys = [
+            k
+            for k in (
+                "preferred_username",
+                "upn",
+                "email",
+                "name",
+                name_typ,
+                "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name",
+                "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress",
+                "sub",
+                "http://schemas.microsoft.com/identity/claims/objectidentifier",
+            )
+            if isinstance(k, str) and k
+        ]
+        role_keys = {
+            k
+            for k in (
+                "roles",
+                "role",
+                role_typ,
+                "http://schemas.microsoft.com/ws/2008/06/identity/claims/role",
+            )
+            if isinstance(k, str) and k
+        }
+
+        claims_by_typ: dict[str, list[str]] = {}
+        for item in claims_list:
+            if not isinstance(item, dict):
+                continue
+            typ = item.get("typ")
+            val = item.get("val")
+            if isinstance(typ, str) and isinstance(val, str) and val.strip():
+                claims_by_typ.setdefault(typ, []).append(val.strip())
+
+        actor: str | None = None
+        for key in actor_keys:
+            vals = claims_by_typ.get(key)
+            if vals:
+                actor = vals[0]
+                break
+        if actor is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="X-MS-CLIENT-PRINCIPAL missing actor identity claim",
+            )
+
+        roles: list[str] = []
+        for rkey in role_keys:
+            roles.extend(claims_by_typ.get(rkey, ()))
+        return AuthenticatedActor(actor=actor, roles=tuple(roles))
+
+    def authenticate_headers(self, headers: Mapping[str, str]) -> AuthenticatedActor:
+        lower = {k.lower(): v for k, v in headers.items()}
+        principal = lower.get("x-ms-client-principal")
+        auth_header = lower.get("authorization", "")
+        bearer_token = (
+            auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+        )
+
+        if self.mode == "easyauth":
+            if not principal:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Missing X-MS-CLIENT-PRINCIPAL header",
+                )
+            return self._parse_easy_auth_principal(principal)
+
+        if self.mode == "entra":
+            if bearer_token:
+                return self.authenticate(bearer_token)
+            if self.trust_easy_auth and principal:
+                return self._parse_easy_auth_principal(principal)
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Missing Authorization: Bearer <token>",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        # local mode: Easy Auth header, simple X-Actor/X-Roles dev headers, or HS256 Bearer JWT
+        if principal:
+            return self._parse_easy_auth_principal(principal)
+        x_actor = lower.get("x-actor", "").strip()
+        if x_actor:
+            raw_roles = lower.get("x-roles", "")
+            roles = tuple(r.strip() for r in raw_roles.split(",") if r.strip())
+            return AuthenticatedActor(actor=x_actor, roles=roles)
+        if bearer_token:
+            return self.authenticate(bearer_token)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing local dev auth header (X-MS-CLIENT-PRINCIPAL, X-Actor, or Bearer token)",
+        )
+
 
 def get_current_actor(
     request: Request,
-    creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
+    _creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
 ) -> AuthenticatedActor:
-    if creds is None or not creds.credentials:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Missing Authorization: Bearer <token>",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
     authenticator: Authenticator = request.app.state.authenticator
-    return authenticator.authenticate(creds.credentials)
+    return authenticator.authenticate_headers(request.headers)
 
 
 def require_roles(*allowed_roles: str) -> Callable[[AuthenticatedActor], AuthenticatedActor]:

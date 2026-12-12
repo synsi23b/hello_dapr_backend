@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import base64
 import importlib.util
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -91,6 +93,45 @@ class TestJwtAuth(unittest.TestCase):
         with self.assertRaises(HTTPException) as ctx:
             checker_denied(identity)
         self.assertEqual(ctx.exception.status_code, 403)
+
+    def test_easy_auth_principal_and_local_headers(self) -> None:
+        principal_payload = {
+            "auth_typ": "aad",
+            "claims": [
+                {"typ": "preferred_username", "val": "bob@example.com"},
+                {"typ": "roles", "val": "Config.Admin"},
+                {"typ": "roles", "val": "Config.Reader"},
+            ],
+        }
+        encoded = base64.b64encode(json.dumps(principal_payload).encode("utf-8")).decode("ascii")
+
+        easy_auth = Authenticator(mode="easyauth")
+        identity = easy_auth.authenticate_headers({"X-MS-CLIENT-PRINCIPAL": encoded})
+        self.assertEqual(
+            identity,
+            AuthenticatedActor(actor="bob@example.com", roles=("Config.Admin", "Config.Reader")),
+        )
+
+        # Local mode accepts simple X-Actor / X-Roles headers without minting JWTs
+        local_auth = Authenticator(mode="local")
+        local_id = local_auth.authenticate_headers(
+            {"X-Actor": "carol@example.com", "X-Roles": "Config.Admin, Config.Reader"}
+        )
+        self.assertEqual(
+            local_id,
+            AuthenticatedActor(actor="carol@example.com", roles=("Config.Admin", "Config.Reader")),
+        )
+
+        # Entra mode ignores Easy Auth headers unless trust_easy_auth=True
+        entra_strict = Authenticator(mode="entra", tenant_id="tenant-123", audience="client-123")
+        with self.assertRaises(HTTPException) as ctx:
+            entra_strict.authenticate_headers({"X-MS-CLIENT-PRINCIPAL": encoded})
+        self.assertEqual(ctx.exception.status_code, 401)
+
+        entra_aca = Authenticator(
+            mode="entra", tenant_id="tenant-123", audience="client-123", trust_easy_auth=True
+        )
+        self.assertEqual(entra_aca.authenticate_headers({"X-MS-CLIENT-PRINCIPAL": encoded}), identity)
 
 
 if __name__ == "__main__":

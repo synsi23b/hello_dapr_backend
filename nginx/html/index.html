@@ -151,8 +151,11 @@
       </h2>
 
       <div class="grid-form">
-        <label style="grid-column:1 / -1">Bearer JWT (run <code>./scripts/dev-token.py --actor alice@example.com</code>)
-          <input id="fToken" placeholder="Paste Bearer JWT here..." oninput="saveToken()" />
+        <label>Actor (local dev Easy Auth header)
+          <input id="fActor" value="alice@example.com" oninput="saveIdentity()" />
+        </label>
+        <label>Roles (comma-separated)
+          <input id="fRoles" value="Config.Admin" oninput="saveIdentity()" />
         </label>
       </div>
 
@@ -207,14 +210,24 @@
   </main>
 
   <script>
-    const tokenInput = document.getElementById("fToken");
-    tokenInput.value = localStorage.getItem("hello_dapr_jwt") || "";
-    function saveToken() {
-      localStorage.setItem("hello_dapr_jwt", tokenInput.value.trim());
+    const actorInput = document.getElementById("fActor");
+    const rolesInput = document.getElementById("fRoles");
+    actorInput.value = localStorage.getItem("hello_dapr_actor") || "alice@example.com";
+    rolesInput.value = localStorage.getItem("hello_dapr_roles") || "Config.Admin";
+    function saveIdentity() {
+      localStorage.setItem("hello_dapr_actor", actorInput.value.trim());
+      localStorage.setItem("hello_dapr_roles", rolesInput.value.trim());
     }
     function authHeaders(extra = {}) {
-      const tok = tokenInput.value.trim();
-      return tok ? { ...extra, Authorization: `Bearer ${tok}` } : extra;
+      const actor = actorInput.value.trim();
+      if (!actor) return extra;
+      const roles = rolesInput.value.split(",").map(r => r.trim()).filter(Boolean);
+      const claims = [
+        { typ: "preferred_username", val: actor },
+        ...roles.map(r => ({ typ: "roles", val: r }))
+      ];
+      const principal = btoa(JSON.stringify({ auth_typ: "aad", claims }));
+      return { ...extra, "X-MS-CLIENT-PRINCIPAL": principal };
     }
 
     async function api(path, opts = {}) {
