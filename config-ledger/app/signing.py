@@ -28,7 +28,7 @@ class LocalSigner:
 
     algorithm: str = "ES256"
 
-    def __init__(self, key_path: Path) -> None:
+    def __init__(self, key_path: Path, public_key_export_path: Path | None = None) -> None:
         self.key_path = key_path
         if key_path.exists():
             pem_bytes = key_path.read_bytes()
@@ -52,6 +52,10 @@ class LocalSigner:
             encoding=serialization.Encoding.PEM,
             format=serialization.PublicFormat.SubjectPublicKeyInfo,
         )
+        if public_key_export_path is not None:
+            public_key_export_path.parent.mkdir(parents=True, exist_ok=True)
+            public_key_export_path.write_bytes(pub_pem)
+            os.chmod(public_key_export_path, 0o644)
         fingerprint = hashlib.sha256(pub_pem).hexdigest()[:12]
         self.key_id = f"local-es256-{fingerprint}"
 
@@ -108,7 +112,9 @@ def create_signer() -> Signer:
     backend = os.getenv("SIGNER_BACKEND", "local").strip().lower()
     if backend == "local":
         key_path = Path(os.getenv("LOCAL_SIGNING_KEY_PATH", "/data/keys/signing_key.pem"))
-        return LocalSigner(key_path)
+        export_raw = os.getenv("LOCAL_PUBLIC_KEY_EXPORT_PATH", "").strip()
+        export_path = Path(export_raw) if export_raw else None
+        return LocalSigner(key_path, public_key_export_path=export_path)
     if backend == "azure":
         vault_url = os.environ["AZURE_KEY_VAULT_URL"]
         key_name = os.environ["AZURE_KEY_VAULT_KEY_NAME"]

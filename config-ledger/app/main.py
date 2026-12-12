@@ -33,6 +33,9 @@ async def lifespan(app: FastAPI):
     mongo_db = os.getenv("MONGO_DB", "hello_dapr")
     dapr_url = os.getenv("DAPR_HTTP_URL", "http://localhost:3500")
     pubsub_name = os.getenv("DAPR_PUBSUB_NAME", "pubsub")
+    app_id = os.getenv("APP_ID", "config-ledger")
+    ledger_topic = os.getenv("LEDGER_TOPIC", "ledger-entries")
+    ledger_module_version = os.getenv("LEDGER_MODULE_VERSION", "0.2.0")
     retry_interval = float(os.getenv("PUBLISH_RETRY_INTERVAL_SECONDS", "60"))
 
     client = AsyncIOMotorClient(mongo_uri)
@@ -46,7 +49,9 @@ async def lifespan(app: FastAPI):
         signer=signer,
         publisher=publisher,
         collection_name="app_config_ledger",
-        topic_name="config-changed",
+        app_id=app_id,
+        ledger_module_version=ledger_module_version,
+        topic_name=ledger_topic,
     )
     await ledger.ensure_indexes()
     authenticator = Authenticator.from_env()

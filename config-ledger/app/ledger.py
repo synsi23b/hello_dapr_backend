@@ -2,9 +2,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import json
 import logging
-import uuid
 from datetime import datetime, timezone
 from typing import Any, Generic, Protocol
 
@@ -12,10 +10,12 @@ import httpx
 from pydantic import ValidationError
 from pymongo.errors import DuplicateKeyError, OperationFailure
 
+from app.jcs import canonicalize
 from app.models import (
-    ConfigChangedEvent,
     ConfigSummary,
     LedgerEntry,
+    LedgerEntryAppendedEvent,
+    LedgerEntryData,
     TConfig,
     VerifiedLedgerEntry,
 )
@@ -29,7 +29,7 @@ class ConcurrentWriteError(Exception):
 
 
 class EventPublisher(Protocol):
-    async def publish(self, topic: str, event: ConfigChangedEvent) -> None: ...
+    async def publish(self, topic: str, event: LedgerEntryAppendedEvent) -> None: ...
 
 
 class DaprEventPublisher:
@@ -37,12 +37,11 @@ class DaprEventPublisher:
         self.dapr_http_url = dapr_http_url.rstrip("/")
         self.pubsub_name = pubsub_name
 
-    async def publish(self, topic: str, event: ConfigChangedEvent) -> None:
+    async def publish(self, topic: str, event: LedgerEntryAppendedEvent) -> None:
         url = f"{self.dapr_http_url}/v1.0/publish/{self.pubsub_name}/{topic}"
         async with httpx.AsyncClient(timeout=5.0) as client:
             resp = await client.post(url, json=event.model_dump(mode="json"))
             resp.raise_for_status()
-
 
 
 class TypedLedger(Generic[TConfig]):
@@ -56,13 +55,17 @@ class TypedLedger(Generic[TConfig]):
         signer: Signer,
         publisher: EventPublisher,
         collection_name: str,
-        topic_name: str = "config-changed",
+        app_id: str = "config-ledger",
+        ledger_module_version: str = "0.2.0",
+        topic_name: str = "ledger-entries",
     ) -> None:
         self._collection = collection
         self._config_model = config_model
         self._signer = signer
         self._publisher = publisher
         self.collection_name = collection_name
+        self.app_id = app_id
+        self.ledger_module_version = ledger_module_version
         self.topic_name = topic_name
 
     async def ensure_indexes(self) -> None:
@@ -93,9 +96,12 @@ class TypedLedger(Generic[TConfig]):
                         prev_hash = str(latest["entry_hash"])
 
                     now = datetime.now(timezone.utc).replace(microsecond=0)
-                    timestamp_iso = now.isoformat()
+                    timestamp_iso = self._normalize_timestamp(now)
                     value_dict = validated.model_dump(mode="json")
                     digest = self._compute_digest(
+                        app_id=self.app_id,
+                        ledger_id=self.collection_name,
+                        ledger_module_version=self.ledger_module_version,
                         key=key,
                         version=version,
                         value=value_dict,
@@ -109,6 +115,9 @@ class TypedLedger(Generic[TConfig]):
                     sig_b64 = base64.b64encode(sig_bytes).decode("ascii")
 
                     doc = {
+                        "app_id": self.app_id,
+                        "ledger_id": self.collection_name,
+                        "ledger_module_version": self.ledger_module_version,
                         "key": key,
                         "version": version,
                         "value": value_dict,
@@ -135,19 +144,7 @@ class TypedLedger(Generic[TConfig]):
                 ) from exc
             raise
 
-        event = ConfigChangedEvent(
-            event_id=str(uuid.uuid4()),
-            collection=self.collection_name,
-            key=key,
-            version=version,
-            notes=notes_clean,
-            actor=actor_clean,
-            timestamp=now,
-            entry_hash=entry_hash,
-            key_id=self._signer.key_id,
-            algorithm=self._signer.algorithm,
-            value=value_dict,
-        )
+        event = self._build_event(doc)
         published = False
         try:
             await self._publisher.publish(self.topic_name, event)
@@ -160,6 +157,9 @@ class TypedLedger(Generic[TConfig]):
             logger.warning("Deferred publish for %s v%s: %s", key, version, exc)
 
         return LedgerEntry[TConfig](
+            app_id=self.app_id,
+            ledger_id=self.collection_name,
+            ledger_module_version=self.ledger_module_version,
             key=key,
             version=version,
             value=validated,
@@ -174,6 +174,30 @@ class TypedLedger(Generic[TConfig]):
             published=published,
         )
 
+    def _build_event(self, doc: dict[str, Any]) -> LedgerEntryAppendedEvent:
+        ts_iso = self._normalize_timestamp(doc["timestamp"])
+        entry_data = LedgerEntryData(
+            app_id=doc.get("app_id", self.app_id),
+            ledger_id=doc.get("ledger_id", self.collection_name),
+            ledger_module_version=doc.get("ledger_module_version", self.ledger_module_version),
+            stream_key=doc["key"],
+            version=doc["version"],
+            actor=doc["actor"],
+            notes=doc["notes"],
+            timestamp=ts_iso,
+            prev_hash=doc.get("prev_hash"),
+            payload=doc["value"],
+        )
+        return LedgerEntryAppendedEvent(
+            event_version=1,
+            event_id=doc["entry_hash"],
+            entry=entry_data,
+            entry_hash=doc["entry_hash"],
+            key_id=doc["key_id"],
+            algorithm=doc["algorithm"],
+            signature=doc["signature"],
+        )
+
     @staticmethod
     def _normalize_timestamp(ts: datetime | str) -> str:
         if isinstance(ts, str):
@@ -182,11 +206,14 @@ class TypedLedger(Generic[TConfig]):
             dt = ts
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone.utc).isoformat()
+        return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
     @staticmethod
     def _compute_digest(
         *,
+        app_id: str,
+        ledger_id: str,
+        ledger_module_version: str,
         key: str,
         version: int,
         value: dict[str, Any],
@@ -195,36 +222,26 @@ class TypedLedger(Generic[TConfig]):
         timestamp_iso: str,
         prev_hash: str | None,
     ) -> bytes:
-        payload = {
-            "key": key,
+        entry_obj = {
+            "app_id": app_id,
+            "ledger_id": ledger_id,
+            "ledger_module_version": ledger_module_version,
+            "stream_key": key,
             "version": version,
-            "value": value,
-            "notes": notes,
             "actor": actor,
+            "notes": notes,
             "timestamp": timestamp_iso,
             "prev_hash": prev_hash,
+            "payload": value,
         }
-        raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        return hashlib.sha256(raw).digest()
+        return hashlib.sha256(canonicalize(entry_obj)).digest()
 
     async def retry_unpublished(self) -> int:
         cursor = self._collection.find({"published": False}, sort=[("key", 1), ("version", 1)])
         docs = await cursor.to_list(length=None)
         retried = 0
         for doc in docs:
-            event = ConfigChangedEvent(
-                event_id=str(uuid.uuid4()),
-                collection=self.collection_name,
-                key=doc["key"],
-                version=doc["version"],
-                notes=doc["notes"],
-                actor=doc["actor"],
-                timestamp=doc["timestamp"],
-                entry_hash=doc["entry_hash"],
-                key_id=doc["key_id"],
-                algorithm=doc["algorithm"],
-                value=doc["value"],
-            )
+            event = self._build_event(doc)
             try:
                 await self._publisher.publish(self.topic_name, event)
                 await self._collection.update_one(
@@ -266,6 +283,9 @@ class TypedLedger(Generic[TConfig]):
 
             ts_iso = self._normalize_timestamp(doc["timestamp"])
             digest = self._compute_digest(
+                app_id=doc.get("app_id", self.app_id),
+                ledger_id=doc.get("ledger_id", self.collection_name),
+                ledger_module_version=doc.get("ledger_module_version", self.ledger_module_version),
                 key=doc["key"],
                 version=doc["version"],
                 value=canonical_value,
@@ -398,5 +418,3 @@ class TypedLedger(Generic[TConfig]):
                 )
             )
         return summaries
-
-

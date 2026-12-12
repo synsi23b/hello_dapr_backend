@@ -19,6 +19,9 @@ class AppConfig(BaseModel):
 
 
 class LedgerEntry(BaseModel, Generic[TConfig]):
+    app_id: str = "config-ledger"
+    ledger_id: str = "app_config_ledger"
+    ledger_module_version: str = "0.2.0"
     key: str
     version: int
     value: TConfig
@@ -51,15 +54,24 @@ class ConfigSummary(BaseModel, Generic[TConfig]):
     tamper_reasons: list[str] = Field(default_factory=list)
 
 
-class ConfigChangedEvent(BaseModel):
-    event_id: str
-    collection: str
-    key: str
-    version: int
-    notes: str
-    actor: str
-    timestamp: datetime
-    entry_hash: str
-    key_id: str
-    algorithm: str
-    value: dict
+class LedgerEntryData(BaseModel):
+    app_id: str = Field(..., min_length=1)
+    ledger_id: str = Field(..., min_length=1)
+    ledger_module_version: str = Field(..., min_length=1)
+    stream_key: str = Field(..., min_length=1)
+    version: int = Field(..., ge=1)
+    actor: str = Field(..., min_length=1)
+    notes: str = Field(..., min_length=1, max_length=500)
+    timestamp: str = Field(..., min_length=1)
+    prev_hash: str | None
+    payload: dict[str, Any]
+
+
+class LedgerEntryAppendedEvent(BaseModel):
+    event_version: int = 1
+    event_id: str = Field(..., min_length=1)
+    entry: LedgerEntryData
+    entry_hash: str = Field(..., min_length=1)
+    key_id: str = Field(..., min_length=1)
+    algorithm: str = Field(..., min_length=1)
+    signature: str = Field(..., min_length=1)

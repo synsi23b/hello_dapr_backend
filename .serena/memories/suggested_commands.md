@@ -2,12 +2,13 @@
 
 ## Run Stack Locally
 
-- Start all services (MongoDB `rs0`, Redis, `config-ledger` + Dapr, `ledger-chaos` + Dapr, `nginx`):
+- Start all services (MongoDB `rs0`, Redis, Azurite, `config-ledger` + Dapr, `ledger-chaos` + Dapr, `ledger-checkpoint` + Dapr, `nginx`):
   `docker compose up --build`
 - Endpoints:
   - Split-pane UI (via Dapr): `http://localhost:8080`
   - `config-ledger` Swagger (direct): `http://localhost:8001/docs`
   - `ledger-chaos` Swagger (direct): `http://localhost:8002/docs`
+  - `ledger-checkpoint` Swagger (direct): `http://localhost:8003/docs`
 
 ## Auth Token (Local Dev)
 
@@ -16,11 +17,10 @@
 
 ## Tests
 
-- Run `config-ledger` unit tests (from repo root or `config-ledger/`):
-  `python3 -m unittest discover -s config-ledger/tests -v`
-- Run single test file:
-  `python3 -m unittest config-ledger/tests/test_ledger.py`
-  `python3 -m unittest config-ledger/tests/test_auth.py`
+- Run `config-ledger` unit tests:
+  `uv run --offline --with fastapi --with pydantic --with motor --with httpx --with cryptography --with pyjwt python3 -m unittest discover -s config-ledger/tests -v`
+- Run `ledger-checkpoint` unit tests:
+  `uv run --offline --with fastapi --with pydantic --with httpx --with cryptography --with pyjwt python3 -m unittest discover -s ledger-checkpoint/tests -v`
 
 ## Darwin Notes
 

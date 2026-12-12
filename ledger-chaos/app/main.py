@@ -65,6 +65,8 @@ async def lifespan(app: FastAPI):
     mongo_uri = os.getenv("MONGO_URI", "mongodb://mongodb:27017/?replicaSet=rs0")
     mongo_db = os.getenv("MONGO_DB", "hello_dapr")
     collection_name = os.getenv("LEDGER_COLLECTION", "app_config_ledger")
+    target_app_id = os.getenv("TARGET_APP_ID", "config-ledger")
+    ledger_topic = os.getenv("LEDGER_TOPIC", "ledger-entries")
     dapr_url = os.getenv("DAPR_HTTP_URL", "http://localhost:3500")
     pubsub_name = os.getenv("DAPR_PUBSUB_NAME", "pubsub")
     statestore_name = os.getenv("DAPR_STATESTORE_NAME", "statestore")
@@ -74,6 +76,9 @@ async def lifespan(app: FastAPI):
 
     app.state.mongo_client = client
     app.state.collection = db[collection_name]
+    app.state.target_app_id = target_app_id
+    app.state.target_ledger_id = collection_name
+    app.state.ledger_topic = ledger_topic
     app.state.pubsub_name = pubsub_name
     app.state.state = DaprStateClient(dapr_http_url=dapr_url, store_name=statestore_name)
     yield
@@ -82,7 +87,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="ledger-chaos",
-    description="Consumes ConfigChanged events via Dapr Pub/Sub and performs reversible ledger tampering.",
+    description="Consumes LedgerEntryAppended events via Dapr Pub/Sub and performs reversible ledger tampering.",
     version="0.1.0",
     lifespan=lifespan,
 )
@@ -95,21 +100,44 @@ async def health():
 
 @app.get("/dapr/subscribe")
 async def dapr_subscribe():
+    match_expr = (
+        f'event.data.entry.app_id == "{app.state.target_app_id}" '
+        f'&& event.data.entry.ledger_id == "{app.state.target_ledger_id}"'
+    )
     return [
         {
             "pubsubname": app.state.pubsub_name,
-            "topic": "config-changed",
-            "route": "/events/config-changed",
+            "topic": app.state.ledger_topic,
+            "routes": {
+                "rules": [
+                    {"match": match_expr, "path": "/events/ledger-entries"},
+                ],
+                "default": "/events/ignored",
+            },
         }
     ]
 
 
-@app.post("/events/config-changed")
-async def on_config_changed(request: Request):
+@app.post("/events/ignored")
+async def on_ignored_event():
+    return {"status": "SUCCESS", "ignored": True}
+
+
+@app.post("/events/ledger-entries")
+async def on_ledger_entry(request: Request):
     body = await request.json()
     payload = body.get("data", body) if isinstance(body, dict) else body
-    event_id = payload.get("event_id") if isinstance(payload, dict) else None
+    if not isinstance(payload, dict):
+        return {"status": "DROP"}
 
+    entry = payload.get("entry") if isinstance(payload.get("entry"), dict) else {}
+    if (
+        entry.get("app_id") != app.state.target_app_id
+        or entry.get("ledger_id") != app.state.target_ledger_id
+    ):
+        return {"status": "SUCCESS", "ignored": True}
+
+    event_id = payload.get("event_id")
     state: DaprStateClient = app.state.state
     events: list[dict[str, Any]] = (await state.get(EVENTS_STATE_KEY)) or []
 
@@ -118,7 +146,12 @@ async def on_config_changed(request: Request):
 
     record = {
         "received_at": datetime.now(timezone.utc).isoformat(),
-        **(payload if isinstance(payload, dict) else {"raw": payload}),
+        "key": entry.get("stream_key"),
+        "version": entry.get("version"),
+        "actor": entry.get("actor"),
+        "notes": entry.get("notes"),
+        "entry_hash": payload.get("entry_hash"),
+        **payload,
     }
     events.insert(0, record)
     events = events[:50]

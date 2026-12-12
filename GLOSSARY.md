@@ -1,29 +1,61 @@
-# Config Ledger
+# Ledger Platform
 
-Tamper-evident, append-only configuration store backed by MongoDB and Dapr Pub/Sub.
+Tamper-evident, append-only microservice audit ledgers paired with an independent WORM witness that stores immutable checkpoints.
 
-## Language
+## Core Ledger
 
-**Config Key**:
-A named configuration stream whose state evolves through an append-only sequence of **Ledger Entries**.
-_Avoid_: config name, key ID
+**App ID**:
+The Dapr application identity of a producing microservice that owns one or more **Ledger IDs** and signs them with its **Signing Key**.
+_Avoid_: service name, producer
+
+**Ledger ID**:
+A logical ledger owned by an **App ID** whose **Ledger Streams** are witnessed independently.
+_Avoid_: config ledger, collection
+
+**Ledger Stream**:
+An independent, append-only sequence of versioned **Ledger Entries** scoped to an **App ID**, **Ledger ID**, and stream key.
+_Avoid_: sequence, track
 
 **Ledger Entry**:
-An immutable, versioned configuration snapshot bound to an **Actor**, **Notes**, `prev_hash`, `entry_hash`, and `ES256` signature, plus a non-signed `published` delivery flag.
-_Avoid_: config record, document
+An immutable, versioned, hash-chained, cryptographically signed audit entry appended to a **Ledger Stream** with a required **Actor** and **Notes**.
+_Avoid_: ledger record, config record, document
 
 **Actor**:
-The verified identity extracted from a Bearer JWT that authored a **Ledger Entry**.
+The verified identity (human or system) that authored a **Ledger Entry**, required on every entry.
 _Avoid_: user, caller
 
 **Notes**:
-The required human-supplied reason explaining why a **Ledger Entry** was appended, included in `entry_hash`.
+The required reason (supplied by a human or system) explaining why a **Ledger Entry** was appended, required on every entry.
 _Avoid_: comment, message
 
+**Signing Key**:
+A versioned asymmetric key bound to one **App ID** and explicitly authorized to sign **Ledger Entries** across all **Ledger IDs** owned by that **App ID**.
+_Avoid_: key, key ID
+
 **Chain Verification**:
-A full replay of a **Config Key**'s **Ledger Entries** from `v1` to confirm version continuity, `prev_hash` links, schema validity, `entry_hash`, and signature.
+A full replay of a **Ledger Stream**'s **Ledger Entries** to confirm version continuity, `prev_hash` links, schema validity, `entry_hash`, and signature.
 _Avoid_: audit, validation
 
 **Tamper Reason**:
-A machine-readable code emitted by **Chain Verification** when an entry fails an integrity check.
+A machine-readable code emitted by **Chain Verification** when a **Ledger Entry** fails an integrity check.
 _Avoid_: error, violation
+
+## Checkpoint Witness
+
+**Checkpoint Receiver**:
+The independent witness service (`ledger-checkpoint`) that verifies incoming **Ledger Entries** and writes **Checkpoints** to its own WORM storage.
+_Avoid_: track writer, second ledger
+
+**Checkpoint**:
+An immutable, independently stored witness copy of a verified **Ledger Entry**, chained to its predecessor in WORM storage.
+_Avoid_: backup, snapshot
+
+**Security Incident**:
+An integrity failure detected by the **Checkpoint Receiver** that halts the affected **Ledger Stream** until operator review.
+_Avoid_: error, warning
+
+## Config Ledger
+
+**Config Key**:
+A named **Ledger Stream** in the `config-ledger` service whose **Ledger Entries** hold versioned configuration snapshots in `payload`.
+_Avoid_: config name, key ID

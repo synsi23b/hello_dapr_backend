@@ -11,8 +11,9 @@ from pymongo.errors import DuplicateKeyError
 # Allow importing app.* from config-ledger/
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from app.jcs import canonicalize  # noqa: E402
 from app.ledger import ConcurrentWriteError, TypedLedger  # noqa: E402
-from app.models import AppConfig, ConfigChangedEvent  # noqa: E402
+from app.models import AppConfig, LedgerEntryAppendedEvent  # noqa: E402
 from app.signing import LocalSigner  # noqa: E402
 
 
@@ -109,10 +110,10 @@ class FakeDB:
 
 class RecordingPublisher:
     def __init__(self) -> None:
-        self.events: list[tuple[str, ConfigChangedEvent]] = []
+        self.events: list[tuple[str, LedgerEntryAppendedEvent]] = []
         self.fail_next: Exception | None = None
 
-    async def publish(self, topic: str, event: ConfigChangedEvent) -> None:
+    async def publish(self, topic: str, event: LedgerEntryAppendedEvent) -> None:
         if self.fail_next is not None:
             err = self.fail_next
             self.fail_next = None
@@ -168,7 +169,17 @@ class TestTypedLedgerAndSigning(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(v1.published)
             self.assertTrue(v2.published)
             self.assertEqual(len(publisher.events), 2)
-            self.assertEqual(publisher.events[1][0], "config-changed")
+            topic, ev2 = publisher.events[1]
+            self.assertEqual(topic, "ledger-entries")
+            self.assertEqual(ev2.event_id, v2.entry_hash)
+            self.assertEqual(ev2.entry.app_id, "config-ledger")
+            self.assertEqual(ev2.entry.ledger_id, "app_config_ledger")
+            self.assertEqual(ev2.entry.ledger_module_version, "0.2.0")
+            self.assertEqual(ev2.entry.stream_key, "checkout")
+            self.assertEqual(ev2.entry.actor, "bob")
+            self.assertEqual(ev2.entry.notes, "enable debug")
+            self.assertEqual(ev2.entry.prev_hash, v1.entry_hash)
+            self.assertEqual(ev2.signature, v2.signature)
 
             # Fast unverified reads: get_latest, get_history, list_configs
             latest = await ledger.get_latest("checkout")
@@ -264,6 +275,32 @@ class TestTypedLedgerAndSigning(unittest.IsolatedAsyncioTestCase):
             latest = await ledger.get_latest("checkout")
             self.assertTrue(latest.published)
             self.assertEqual(await ledger.retry_unpublished(), 0)
+
+
+class TestJcsCanonicalization(unittest.TestCase):
+    def test_rfc8785_numbers_and_key_order(self) -> None:
+        self.assertEqual(canonicalize(0.0), b"0")
+        self.assertEqual(canonicalize(-0.0), b"0")
+        self.assertEqual(canonicalize(100.0), b"100")
+        self.assertEqual(canonicalize(4.50), b"4.5")
+        self.assertEqual(canonicalize(2e-3), b"0.002")
+        self.assertEqual(canonicalize(1e-6), b"0.000001")
+        self.assertEqual(canonicalize(1e-7), b"1e-7")
+        self.assertEqual(canonicalize(1e20), b"100000000000000000000")
+        self.assertEqual(canonicalize(1e21), b"1e+21")
+        self.assertEqual(canonicalize(333333333.3333333), b"333333333.3333333")
+        self.assertEqual(canonicalize(1e-27), b"1e-27")
+        self.assertEqual(
+            canonicalize({"b": 1, "a": 2, "c": "\n\x01"}),
+            b'{"a":2,"b":1,"c":"\\n\\u0001"}',
+        )
+
+    def test_rejects_non_finite_floats(self) -> None:
+        with self.assertRaises(ValueError):
+            canonicalize(float("nan"))
+        with self.assertRaises(ValueError):
+            canonicalize(float("inf"))
+
 
 if __name__ == "__main__":
     unittest.main()

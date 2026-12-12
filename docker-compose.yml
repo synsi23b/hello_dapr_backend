@@ -23,19 +23,32 @@ services:
     ports:
       - "6379:6379"
 
+  azurite:
+    image: mcr.microsoft.com/azure-storage/azurite:latest
+    command: ["azurite-blob", "--blobHost", "0.0.0.0", "--blobPort", "10000"]
+    ports:
+      - "10000:10000"
+    volumes:
+      - azurite_data:/data
+
   config-ledger:
     build: ./config-ledger
     ports:
       - "8001:8000"
     volumes:
       - signing_keys:/data/keys
+      - public_keys:/data/public-keys
     environment:
       MONGO_URI: mongodb://mongodb:27017/?replicaSet=rs0
       MONGO_DB: hello_dapr
       DAPR_HTTP_URL: http://localhost:3500
       DAPR_PUBSUB_NAME: pubsub
+      APP_ID: config-ledger
+      LEDGER_TOPIC: ledger-entries
+      LEDGER_MODULE_VERSION: "0.2.0"
       SIGNER_BACKEND: ${SIGNER_BACKEND:-local}
       LOCAL_SIGNING_KEY_PATH: /data/keys/signing_key.pem
+      LOCAL_PUBLIC_KEY_EXPORT_PATH: /data/public-keys/local-es256.pub.pem
       AZURE_KEY_VAULT_URL: ${AZURE_KEY_VAULT_URL:-}
       AZURE_KEY_VAULT_KEY_NAME: ${AZURE_KEY_VAULT_KEY_NAME:-}
       AUTH_MODE: ${AUTH_MODE:-local}
@@ -79,6 +92,8 @@ services:
       MONGO_URI: mongodb://mongodb:27017/?replicaSet=rs0
       MONGO_DB: hello_dapr
       LEDGER_COLLECTION: app_config_ledger
+      TARGET_APP_ID: config-ledger
+      LEDGER_TOPIC: ledger-entries
       DAPR_HTTP_URL: http://localhost:3500
       DAPR_PUBSUB_NAME: pubsub
       DAPR_STATESTORE_NAME: statestore
@@ -109,6 +124,51 @@ services:
       - ledger-chaos
       - redis
 
+  ledger-checkpoint:
+    build: ./ledger-checkpoint
+    ports:
+      - "8003:8000"
+    volumes:
+      - public_keys:/data/public-keys:ro
+    environment:
+      DAPR_PUBSUB_NAME: pubsub
+      LEDGER_TOPIC: ledger-entries
+      AZURE_STORAGE_CONNECTION_STRING: ${AZURE_STORAGE_CONNECTION_STRING:-DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://azurite:10000/devstoreaccount1;}
+      KEY_RESOLVER_BACKEND: ${KEY_RESOLVER_BACKEND:-local}
+      LOCAL_PUBLIC_KEY_PATH: /data/public-keys/local-es256.pub.pem
+      AUTH_MODE: ${AUTH_MODE:-local}
+      DEV_JWT_SECRET: ${DEV_JWT_SECRET:-dev-local-secret-change-me-32-bytes!}
+      DEV_JWT_AUDIENCE: ${DEV_JWT_AUDIENCE:-hello-dapr-backend}
+      DEV_JWT_ISSUER: ${DEV_JWT_ISSUER:-https://dev-local-issuer}
+      ENTRA_TENANT_ID: ${ENTRA_TENANT_ID:-}
+      ENTRA_CLIENT_ID: ${ENTRA_CLIENT_ID:-}
+    depends_on:
+      azurite:
+        condition: service_started
+      redis:
+        condition: service_started
+
+  ledger-checkpoint-dapr:
+    image: daprio/daprd:1.14.4
+    command:
+      [
+        "./daprd",
+        "-app-id",
+        "ledger-checkpoint",
+        "-app-port",
+        "8000",
+        "-dapr-http-port",
+        "3500",
+        "-resources-path",
+        "/components",
+      ]
+    volumes:
+      - ./dapr/components:/components:ro
+    network_mode: "service:ledger-checkpoint"
+    depends_on:
+      - ledger-checkpoint
+      - redis
+
   nginx:
     build: ./nginx
     ports:
@@ -118,7 +178,11 @@ services:
       - config-ledger-dapr
       - ledger-chaos
       - ledger-chaos-dapr
+      - ledger-checkpoint
+      - ledger-checkpoint-dapr
 
 volumes:
   mongo_data:
+  azurite_data:
   signing_keys:
+  public_keys:

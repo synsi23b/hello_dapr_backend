@@ -3,8 +3,8 @@
 Run after code changes before declaring a task complete:
 
 1. Run `config-ledger` unit suite:
-   `python3 -m unittest discover -s config-ledger/tests -v`
-2. If Dockerfiles, `docker-compose.yml`, `dapr/components/`, `nginx/`, or `ledger-chaos/` changed, verify container build/startup if Docker is available:
-   `docker compose config` (syntax/interpolation check) and `docker compose up --build` (integration).
-3. If memories were added/renamed/deleted, verify memory references:
-   `serena memories check`
+   `uv run --offline --with fastapi --with pydantic --with motor --with httpx --with cryptography --with pyjwt python3 -m unittest discover -s config-ledger/tests -v`
+2. Run `ledger-checkpoint` unit suite:
+   `uv run --offline --with fastapi --with pydantic --with httpx --with cryptography --with pyjwt python3 -m unittest discover -s ledger-checkpoint/tests -v`
+3. If Dockerfiles, `docker-compose.yml`, `dapr/`, `nginx/`, or `ledger-chaos/` changed, verify YAML/JSON configs (and run `docker compose config` / `docker compose up --build` if Docker is available).
+4. If memories were added/renamed/deleted, verify memory references.
