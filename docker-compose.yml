@@ -1,0 +1,124 @@
+services:
+  mongodb:
+    image: mongo:9
+    command: ["mongod", "--replSet", "rs0", "--bind_ip_all"]
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "mongosh",
+          "--quiet",
+          "--eval",
+          "try { rs.status().ok } catch (e) { rs.initiate({_id: 'rs0', members: [{_id: 0, host: 'mongodb:27017'}]}) }",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+
+  config-ledger:
+    build: ./config-ledger
+    ports:
+      - "8001:8000"
+    volumes:
+      - signing_keys:/data/keys
+    environment:
+      MONGO_URI: mongodb://mongodb:27017/?replicaSet=rs0
+      MONGO_DB: hello_dapr
+      DAPR_HTTP_URL: http://localhost:3500
+      DAPR_PUBSUB_NAME: pubsub
+      SIGNER_BACKEND: ${SIGNER_BACKEND:-local}
+      LOCAL_SIGNING_KEY_PATH: /data/keys/signing_key.pem
+      AZURE_KEY_VAULT_URL: ${AZURE_KEY_VAULT_URL:-}
+      AZURE_KEY_VAULT_KEY_NAME: ${AZURE_KEY_VAULT_KEY_NAME:-}
+      AUTH_MODE: ${AUTH_MODE:-local}
+      DEV_JWT_SECRET: ${DEV_JWT_SECRET:-dev-local-secret-change-me-32-bytes!}
+      DEV_JWT_AUDIENCE: ${DEV_JWT_AUDIENCE:-hello-dapr-backend}
+      DEV_JWT_ISSUER: ${DEV_JWT_ISSUER:-https://dev-local-issuer}
+      ENTRA_TENANT_ID: ${ENTRA_TENANT_ID:-}
+      ENTRA_CLIENT_ID: ${ENTRA_CLIENT_ID:-}
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      redis:
+        condition: service_started
+
+  config-ledger-dapr:
+    image: daprio/daprd:1.14.4
+    command:
+      [
+        "./daprd",
+        "-app-id",
+        "config-ledger",
+        "-app-port",
+        "8000",
+        "-dapr-http-port",
+        "3500",
+        "-resources-path",
+        "/components",
+      ]
+    volumes:
+      - ./dapr/components:/components:ro
+    network_mode: "service:config-ledger"
+    depends_on:
+      - config-ledger
+      - redis
+
+  ledger-chaos:
+    build: ./ledger-chaos
+    ports:
+      - "8002:8000"
+    environment:
+      MONGO_URI: mongodb://mongodb:27017/?replicaSet=rs0
+      MONGO_DB: hello_dapr
+      LEDGER_COLLECTION: app_config_ledger
+      DAPR_HTTP_URL: http://localhost:3500
+      DAPR_PUBSUB_NAME: pubsub
+      DAPR_STATESTORE_NAME: statestore
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      redis:
+        condition: service_started
+
+  ledger-chaos-dapr:
+    image: daprio/daprd:1.14.4
+    command:
+      [
+        "./daprd",
+        "-app-id",
+        "ledger-chaos",
+        "-app-port",
+        "8000",
+        "-dapr-http-port",
+        "3500",
+        "-resources-path",
+        "/components",
+      ]
+    volumes:
+      - ./dapr/components:/components:ro
+    network_mode: "service:ledger-chaos"
+    depends_on:
+      - ledger-chaos
+      - redis
+
+  nginx:
+    build: ./nginx
+    ports:
+      - "8080:80"
+    depends_on:
+      - config-ledger
+      - config-ledger-dapr
+      - ledger-chaos
+      - ledger-chaos-dapr
+
+volumes:
+  mongo_data:
+  signing_keys:

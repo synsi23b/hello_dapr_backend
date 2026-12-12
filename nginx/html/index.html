@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>hello_dapr_backend — Config Ledger &amp; Chaos</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --border: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --valid: #22c55e;
+      --tampered: #ef4444;
+      --warn: #f59e0b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    header {
+      padding: 14px 20px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    header h1 { margin: 0; font-size: 16px; }
+    header .links a {
+      color: var(--accent);
+      text-decoration: none;
+      margin-left: 14px;
+      font-size: 13px;
+    }
+    .split {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+      padding: 16px;
+      min-height: calc(100vh - 54px);
+    }
+    .pane {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .pane h2 {
+      margin: 0;
+      font-size: 15px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .grid-form {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      background: rgba(15, 23, 42, 0.5);
+      padding: 12px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+    }
+    label { font-size: 12px; color: var(--muted); display: flex; flex-direction: column; gap: 4px; }
+    input, select {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 6px 8px;
+      font-size: 13px;
+    }
+    .row-checks {
+      grid-column: 1 / -1;
+      display: flex;
+      gap: 16px;
+      align-items: center;
+    }
+    .row-checks label { flex-direction: row; align-items: center; gap: 6px; color: var(--text); }
+    button {
+      background: var(--accent);
+      color: #0f172a;
+      border: none;
+      border-radius: 4px;
+      padding: 7px 12px;
+      font-weight: 600;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    button.danger { background: var(--tampered); color: #fff; }
+    button.warn { background: var(--warn); color: #0f172a; }
+    button.good { background: var(--valid); color: #0f172a; }
+    button.ghost { background: transparent; color: var(--accent); border: 1px solid var(--border); }
+    .card {
+      background: rgba(15, 23, 42, 0.55);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px 12px;
+      margin-bottom: 8px;
+    }
+    .card.tampered { border-color: var(--tampered); }
+    .card.valid { border-color: rgba(34, 197, 94, 0.45); }
+    .badge {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+    }
+    .badge.valid { background: rgba(34, 197, 94, 0.2); color: var(--valid); }
+    .badge.tampered { background: rgba(239, 68, 68, 0.2); color: var(--tampered); }
+    pre {
+      margin: 6px 0 0;
+      font-size: 11px;
+      color: var(--muted);
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+    .err { color: var(--tampered); font-size: 12px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>hello_dapr_backend — Configuration Ledger &amp; Chaos Split Pane</h1>
+    <div class="links">
+      <a href="http://localhost:8001/docs" target="_blank">config-ledger Swagger</a>
+      <a href="http://localhost:8002/docs" target="_blank">ledger-chaos Swagger</a>
+    </div>
+  </header>
+
+  <main class="split">
+    <!-- LEFT PANE: config-ledger (no notes displayed, no tamper controls) -->
+    <section class="pane">
+      <h2>
+        <span>config-ledger (via Dapr Service Invocation)</span>
+        <button class="ghost" onclick="refreshAll()">Refresh</button>
+      </h2>
+
+      <div class="grid-form">
+        <label style="grid-column:1 / -1">Bearer JWT (run <code>./scripts/dev-token.py --actor alice@example.com</code>)
+          <input id="fToken" placeholder="Paste Bearer JWT here..." oninput="saveToken()" />
+        </label>
+      </div>
+
+      <form class="grid-form" id="writeForm" onsubmit="submitConfig(event)">
+        <label>Config Key
+          <input id="fKey" value="checkout" required />
+        </label>
+        <label>Log Level
+          <select id="fLogLevel">
+            <option>DEBUG</option>
+            <option selected>INFO</option>
+            <option>WARNING</option>
+            <option>ERROR</option>
+          </select>
+        </label>
+        <label>Max Retries (0-20)
+          <input id="fRetries" type="number" min="0" max="20" value="3" required />
+        </label>
+        <label>Rate Limit RPS
+          <input id="fRps" type="number" step="0.1" min="0.1" max="10000" value="100" required />
+        </label>
+        <label style="grid-column:1 / -1">Ledger Notes (required, stored in DB only)
+          <input id="fNotes" value="initial rollout" required />
+        </label>
+        <div class="row-checks">
+          <label><input id="fEnabled" type="checkbox" checked /> Enabled</label>
+          <label><input id="fMaint" type="checkbox" /> Maintenance Mode</label>
+          <button type="submit" style="margin-left:auto">Append &amp; Sign Version</button>
+        </div>
+      </form>
+      <div id="configErr" class="err"></div>
+      <div id="configsList"></div>
+    </section>
+
+    <!-- RIGHT PANE: ledger-chaos (history values + notes + tamper controls) -->
+    <section class="pane">
+      <h2>
+        <span>ledger-chaos (DB History, Tamper Controls &amp; Pub/Sub)</span>
+        <button class="ghost" onclick="refreshAll()">Refresh</button>
+      </h2>
+
+      <div>
+        <strong style="font-size:13px">Ledger History &amp; Tamper Controls</strong>
+        <div id="ledgerHistoryList" style="margin-top:6px"></div>
+      </div>
+
+      <div>
+        <strong style="font-size:13px">Received ConfigChanged Events (Dapr Pub/Sub)</strong>
+        <div id="eventsList" style="margin-top:6px"></div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const tokenInput = document.getElementById("fToken");
+    tokenInput.value = localStorage.getItem("hello_dapr_jwt") || "";
+    function saveToken() {
+      localStorage.setItem("hello_dapr_jwt", tokenInput.value.trim());
+    }
+    function authHeaders(extra = {}) {
+      const tok = tokenInput.value.trim();
+      return tok ? { ...extra, Authorization: `Bearer ${tok}` } : extra;
+    }
+
+    async function api(path, opts = {}) {
+      const res = await fetch(path, opts);
+      const text = await res.text();
+      let data = null;
+      try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+      if (!res.ok) throw new Error(typeof data === "object" && data?.detail ? JSON.stringify(data.detail) : text || res.statusText);
+      return data;
+    }
+
+    async function submitConfig(e) {
+      e.preventDefault();
+      document.getElementById("configErr").textContent = "";
+      const key = document.getElementById("fKey").value.trim();
+      const body = {
+        notes: document.getElementById("fNotes").value.trim(),
+        value: {
+          enabled: document.getElementById("fEnabled").checked,
+          log_level: document.getElementById("fLogLevel").value,
+          max_retries: Number(document.getElementById("fRetries").value),
+          rate_limit_rps: Number(document.getElementById("fRps").value),
+          maintenance_mode: document.getElementById("fMaint").checked
+        }
+      };
+      try {
+        await api(`/api/config/configs/${encodeURIComponent(key)}`, {
+          method: "POST",
+          headers: authHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify(body)
+        });
+        await new Promise(r => setTimeout(r, 250));
+        await refreshAll();
+      } catch (err) {
+        document.getElementById("configErr").textContent = err.message;
+      }
+    }
+
+    async function tamperValue(key, version) {
+      await api("/api/chaos/chaos/tamper-value", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ key, version, tampered_notes: "HACKED_BY_BAD_ACTOR", tampered_maintenance_mode: true })
+      });
+      await refreshAll();
+    }
+
+    async function tamperChain(key, version) {
+      await api("/api/chaos/chaos/tamper-chain", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ key, version })
+      });
+      await refreshAll();
+    }
+
+    async function revertTamper(key, version) {
+      await api("/api/chaos/chaos/revert", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ key, version })
+      });
+      await refreshAll();
+    }
+
+    async function refreshAll() {
+      document.getElementById("configErr").textContent = "";
+      const [chaosRes, configRes] = await Promise.allSettled([
+        Promise.all([api("/api/chaos/ledger"), api("/api/chaos/events")]),
+        api("/api/config/configs", { headers: authHeaders() })
+      ]);
+
+      if (configRes.status === "fulfilled") {
+        const configs = configRes.value;
+        document.getElementById("configsList").innerHTML = configs.length === 0
+          ? `<div class="card"><pre>No configs yet. Append one above.</pre></div>`
+          : configs.map(c => `
+            <div class="card ${c.status}">
+              <div style="display:flex;justify-content:space-between;align-items:center">
+                <strong>${c.key} (v${c.latest_version})</strong>
+                <span class="badge ${c.status}">${c.status}</span>
+              </div>
+              <pre>actor: ${c.actor} | key_id: ${c.key_id} (${c.algorithm})</pre>
+              ${c.tamper_reasons.length ? `<pre style="color:var(--tampered)">reasons: ${c.tamper_reasons.join(", ")}</pre>` : ""}
+              <pre>${JSON.stringify(c.value, null, 2)}</pre>
+            </div>
+          `).join("");
+      } else {
+        document.getElementById("configErr").textContent = configRes.reason.message;
+      }
+
+      if (chaosRes.status === "fulfilled") {
+        const [ledgerKeys, events] = chaosRes.value;
+        document.getElementById("ledgerHistoryList").innerHTML = ledgerKeys.length === 0
+          ? `<div class="card"><pre>No ledger entries in MongoDB yet.</pre></div>`
+          : ledgerKeys.map(group => `
+            <div class="card">
+              <strong>${group.key}</strong>
+              ${group.entries.map(e => `
+                <div class="card ${e.has_snapshot ? "tampered" : ""}" style="margin-top:8px;margin-bottom:0">
+                  <div style="display:flex;justify-content:space-between;align-items:center">
+                    <span><strong>v${e.version}</strong> <small style="color:var(--muted)">by ${e.actor}</small></span>
+                    ${e.has_snapshot ? `<span class="badge tampered">Snapshot Active</span>` : ""}
+                  </div>
+                  <pre>notes: ${e.notes}</pre>
+                  <pre>prev_hash: ${e.prev_hash ?? "null"}</pre>
+                  <pre>${JSON.stringify(e.value, null, 2)}</pre>
+                  <div class="actions">
+                    <button class="danger" onclick="tamperValue('${group.key}', ${e.version})">Tamper Value</button>
+                    <button class="warn" onclick="tamperChain('${group.key}', ${e.version})">Break Hash Chain</button>
+                    ${e.has_snapshot ? `<button class="good" onclick="revertTamper('${group.key}', ${e.version})">Revert</button>` : ""}
+                  </div>
+                </div>
+              `).join("")}
+            </div>
+          `).join("");
+
+        document.getElementById("eventsList").innerHTML = events.length === 0
+          ? `<div class="card"><pre>No ConfigChanged events received yet.</pre></div>`
+          : events.slice(0, 12).map(ev => `
+            <div class="card">
+              <div style="display:flex;justify-content:space-between">
+                <strong>${ev.key} v${ev.version}</strong>
+                <small style="color:var(--muted)">${ev.actor}</small>
+              </div>
+              <pre>notes: ${ev.notes ?? ""} | hash: ${ev.entry_hash}</pre>
+            </div>
+          `).join("");
+      }
+    }
+
+    refreshAll();
+  </script>
+</body>
+</html>
