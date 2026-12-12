@@ -7,3 +7,4 @@ pyjwt[crypto]>=2.10.1
 azure-identity>=1.19.0
 azure-keyvault-keys>=4.10.0
 azure-storage-blob>=12.24.0
+aiohttp>=3.11.0

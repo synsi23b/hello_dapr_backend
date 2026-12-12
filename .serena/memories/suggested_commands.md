@@ -3,7 +3,7 @@
 ## Run Stack Locally
 
 - Start all services (MongoDB `rs0`, Redis, Azurite, `config-ledger` + Dapr, `ledger-chaos` + Dapr, `ledger-checkpoint` + Dapr, `nginx`):
-  `docker compose up --build`
+  `podman compose up -d --build`
 - Endpoints:
   - Split-pane UI (via Dapr): `http://localhost:8080`
   - `config-ledger` Swagger (direct): `http://localhost:8001/docs`

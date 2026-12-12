@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import uuid
@@ -91,11 +92,20 @@ class CheckpointProcessor:
         self._storage = storage
         self._key_resolver = key_resolver
         self._policy = policy
+        self._stream_locks: dict[tuple[str, str, str], asyncio.Lock] = {}
         self._checkpoints_written = 0
         self._duplicates_accepted = 0
         self._gaps_deferred = 0
         self._incidents_recorded = 0
         self._last_accepted_at: str | None = None
+
+    def _get_stream_lock(self, app_id: str, ledger_id: str, stream_key: str) -> asyncio.Lock:
+        key = (app_id, ledger_id, stream_key)
+        lock = self._stream_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._stream_locks[key] = lock
+        return lock
 
     async def _record_incident(
         self,
@@ -169,6 +179,13 @@ class CheckpointProcessor:
             )
             return ProcessResult(action="DROP", detail=incident.reason, incident=incident)
 
+        entry = event.entry
+        async with self._get_stream_lock(entry.app_id, entry.ledger_id, entry.stream_key):
+            return await self._process_validated_event(raw_event, event)
+
+    async def _process_validated_event(
+        self, raw_event: dict[str, Any], event: LedgerEntryAppendedEvent
+    ) -> ProcessResult:
         entry = event.entry
         if event.event_version != 1 or event.algorithm != "ES256":
             incident = await self._record_incident(

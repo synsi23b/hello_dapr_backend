@@ -66,7 +66,15 @@ class AllowlistPolicy:
         return True, None
 
     def expected_start_version(self, app_id: str, ledger_id: str, stream_key: str) -> int | None:
-        return self.config.expected_start_versions.get(f"{app_id}/{ledger_id}/{stream_key}")
+        pins = self.config.expected_start_versions
+        for candidate in (
+            f"{app_id}/{ledger_id}/{stream_key}",
+            f"{app_id}/{ledger_id}/*",
+            f"{app_id}/*/*",
+        ):
+            if candidate in pins:
+                return pins[candidate]
+        return None
 
     @classmethod
     def from_env(cls) -> AllowlistPolicy:

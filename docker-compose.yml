@@ -136,6 +136,7 @@ services:
       AZURE_STORAGE_CONNECTION_STRING: ${AZURE_STORAGE_CONNECTION_STRING:-DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://azurite:10000/devstoreaccount1;}
       KEY_RESOLVER_BACKEND: ${KEY_RESOLVER_BACKEND:-local}
       LOCAL_PUBLIC_KEY_PATH: /data/public-keys/local-es256.pub.pem
+      ALLOWLIST_JSON: ${ALLOWLIST_JSON:-{"allow_all_local":true,"expected_start_versions":{"config-ledger/app_config_ledger/*":1}}}
       AUTH_MODE: ${AUTH_MODE:-local}
       DEV_JWT_SECRET: ${DEV_JWT_SECRET:-dev-local-secret-change-me-32-bytes!}
       DEV_JWT_AUDIENCE: ${DEV_JWT_AUDIENCE:-hello-dapr-backend}

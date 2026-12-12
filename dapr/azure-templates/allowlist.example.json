@@ -9,6 +9,7 @@
     }
   },
   "expected_start_versions": {
-    "config-ledger/app_config_ledger/example-pinned-stream": 1
+    "config-ledger/app_config_ledger/*": 1,
+    "config-ledger/app_config_ledger/legacy-stream": 50
   }
 }

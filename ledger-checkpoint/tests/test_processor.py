@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import sys
@@ -346,6 +347,75 @@ class TestCheckpointProcessor(unittest.IsolatedAsyncioTestCase):
         res = await proc.process_raw_event(signer.make_event(version=1))
         self.assertEqual(res.action, "RETRY")
         self.assertEqual(len(await storage.list_incidents()), 0)
+
+    async def test_wildcard_expected_start_version_and_exact_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = _TestSigner()
+            Path(tmp, f"{signer.key_id}.pem").write_bytes(signer.pub_pem)
+            policy = AllowlistPolicy(
+                AllowlistConfig(
+                    allow_all_local=True,
+                    expected_start_versions={
+                        "config-ledger/app_config_ledger/*": 1,
+                        "config-ledger/app_config_ledger/legacy": 50,
+                    },
+                )
+            )
+            storage = InMemoryCheckpointStorage()
+            proc = CheckpointProcessor(
+                storage=storage,
+                key_resolver=LocalPemKeyResolver(key_path=Path(tmp)),
+                policy=policy,
+            )
+
+            # Greenfield stream defers v2 with RETRY until v1 arrives
+            v1 = signer.make_event(stream_key="greenfield", version=1, prev_hash=None)
+            v2 = signer.make_event(stream_key="greenfield", version=2, prev_hash=v1["entry_hash"])
+            self.assertEqual((await proc.process_raw_event(v2)).action, "RETRY")
+            self.assertEqual((await proc.process_raw_event(v1)).action, "SUCCESS")
+            self.assertEqual((await proc.process_raw_event(v2)).action, "SUCCESS")
+
+            # Exact override takes precedence over wildcard
+            e50 = signer.make_event(stream_key="legacy", version=50, prev_hash="hash-49")
+            self.assertEqual((await proc.process_raw_event(e50)).action, "SUCCESS")
+            cur, _ = await storage.get_cursor("config-ledger", "app_config_ledger", "legacy")
+            assert cur
+            self.assertEqual(cur.start_version, 50)
+
+    async def test_concurrent_out_of_order_delivery_serialized_by_stream_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = _TestSigner()
+            Path(tmp, f"{signer.key_id}.pem").write_bytes(signer.pub_pem)
+            policy = AllowlistPolicy(
+                AllowlistConfig(
+                    allow_all_local=True,
+                    expected_start_versions={"config-ledger/app_config_ledger/*": 1},
+                )
+            )
+            storage = InMemoryCheckpointStorage()
+            proc = CheckpointProcessor(
+                storage=storage,
+                key_resolver=LocalPemKeyResolver(key_path=Path(tmp)),
+                policy=policy,
+            )
+
+            v1 = signer.make_event(stream_key="race", version=1, prev_hash=None)
+            v2 = signer.make_event(stream_key="race", version=2, prev_hash=v1["entry_hash"])
+
+            res_v2, res_v1 = await asyncio.gather(
+                proc.process_raw_event(v2),
+                proc.process_raw_event(v1),
+            )
+            self.assertEqual(res_v1.action, "SUCCESS")
+            self.assertEqual(res_v2.action, "RETRY")
+            self.assertEqual(len(await storage.list_incidents()), 0)
+
+            res_v2_retry = await proc.process_raw_event(v2)
+            self.assertEqual(res_v2_retry.action, "SUCCESS")
+            cp1 = await storage.get_checkpoint("config-ledger", "app_config_ledger", "race", 1)
+            cp2 = await storage.get_checkpoint("config-ledger", "app_config_ledger", "race", 2)
+            assert cp1 and cp2
+            self.assertEqual(cp2.prev_checkpoint_hash, cp1.checkpoint_hash)
 
 
 if __name__ == "__main__":

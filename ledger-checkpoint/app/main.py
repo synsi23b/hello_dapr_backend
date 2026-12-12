@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 from contextlib import asynccontextmanager
 
@@ -27,7 +28,14 @@ async def lifespan(app: FastAPI):
         checkpoints_container=checkpoints_container,
         state_container=state_container,
     )
-    await storage.ensure_containers()
+    for attempt in range(15):
+        try:
+            await storage.ensure_containers()
+            break
+        except Exception:
+            if attempt == 14:
+                raise
+            await asyncio.sleep(1.0)
 
     key_resolver = create_key_resolver()
     policy = AllowlistPolicy.from_env()
