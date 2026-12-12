@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Generic, Protocol
@@ -16,8 +17,11 @@ from app.models import (
     ConfigSummary,
     LedgerEntry,
     TConfig,
+    VerifiedLedgerEntry,
 )
 from app.signing import Signer
+
+logger = logging.getLogger(__name__)
 
 
 class ConcurrentWriteError(Exception):
@@ -39,37 +43,6 @@ class DaprEventPublisher:
             resp = await client.post(url, json=event.model_dump(mode="json"))
             resp.raise_for_status()
 
-
-def canonical_payload_bytes(
-    *,
-    key: str,
-    version: int,
-    value: dict[str, Any],
-    notes: str,
-    actor: str,
-    timestamp_iso: str,
-    prev_hash: str | None,
-) -> bytes:
-    payload = {
-        "key": key,
-        "version": version,
-        "value": value,
-        "notes": notes,
-        "actor": actor,
-        "timestamp": timestamp_iso,
-        "prev_hash": prev_hash,
-    }
-    return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-
-
-def _normalize_timestamp(ts: datetime | str) -> str:
-    if isinstance(ts, str):
-        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-    else:
-        dt = ts
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc).isoformat()
 
 
 class TypedLedger(Generic[TConfig]):
@@ -94,6 +67,7 @@ class TypedLedger(Generic[TConfig]):
 
     async def ensure_indexes(self) -> None:
         await self._collection.create_index([("key", 1), ("version", 1)], unique=True)
+        await self._collection.create_index([("published", 1)])
 
     async def append(self, key: str, value: TConfig, actor: str, notes: str) -> LedgerEntry[TConfig]:
         actor_clean = actor.strip()
@@ -121,8 +95,7 @@ class TypedLedger(Generic[TConfig]):
                     now = datetime.now(timezone.utc).replace(microsecond=0)
                     timestamp_iso = now.isoformat()
                     value_dict = validated.model_dump(mode="json")
-
-                    raw = canonical_payload_bytes(
+                    digest = self._compute_digest(
                         key=key,
                         version=version,
                         value=value_dict,
@@ -131,7 +104,6 @@ class TypedLedger(Generic[TConfig]):
                         timestamp_iso=timestamp_iso,
                         prev_hash=prev_hash,
                     )
-                    digest = hashlib.sha256(raw).digest()
                     entry_hash = digest.hex()
                     sig_bytes = await self._signer.sign(digest)
                     sig_b64 = base64.b64encode(sig_bytes).decode("ascii")
@@ -148,8 +120,10 @@ class TypedLedger(Generic[TConfig]):
                         "key_id": self._signer.key_id,
                         "algorithm": self._signer.algorithm,
                         "signature": sig_b64,
+                        "published": False,
                     }
                     await self._collection.insert_one(doc, session=session)
+
         except DuplicateKeyError as exc:
             raise ConcurrentWriteError(
                 f"Concurrent update detected for key {key!r}; please retry."
@@ -174,7 +148,16 @@ class TypedLedger(Generic[TConfig]):
             algorithm=self._signer.algorithm,
             value=value_dict,
         )
-        await self._publisher.publish(self.topic_name, event)
+        published = False
+        try:
+            await self._publisher.publish(self.topic_name, event)
+            await self._collection.update_one(
+                {"key": key, "version": version},
+                {"$set": {"published": True}},
+            )
+            published = True
+        except Exception as exc:
+            logger.warning("Deferred publish for %s v%s: %s", key, version, exc)
 
         return LedgerEntry[TConfig](
             key=key,
@@ -188,7 +171,72 @@ class TypedLedger(Generic[TConfig]):
             key_id=self._signer.key_id,
             algorithm=self._signer.algorithm,
             signature=sig_b64,
+            published=published,
         )
+
+    @staticmethod
+    def _normalize_timestamp(ts: datetime | str) -> str:
+        if isinstance(ts, str):
+            dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        else:
+            dt = ts
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).isoformat()
+
+    @staticmethod
+    def _compute_digest(
+        *,
+        key: str,
+        version: int,
+        value: dict[str, Any],
+        notes: str,
+        actor: str,
+        timestamp_iso: str,
+        prev_hash: str | None,
+    ) -> bytes:
+        payload = {
+            "key": key,
+            "version": version,
+            "value": value,
+            "notes": notes,
+            "actor": actor,
+            "timestamp": timestamp_iso,
+            "prev_hash": prev_hash,
+        }
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(raw).digest()
+
+    async def retry_unpublished(self) -> int:
+        cursor = self._collection.find({"published": False}, sort=[("key", 1), ("version", 1)])
+        docs = await cursor.to_list(length=None)
+        retried = 0
+        for doc in docs:
+            event = ConfigChangedEvent(
+                event_id=str(uuid.uuid4()),
+                collection=self.collection_name,
+                key=doc["key"],
+                version=doc["version"],
+                notes=doc["notes"],
+                actor=doc["actor"],
+                timestamp=doc["timestamp"],
+                entry_hash=doc["entry_hash"],
+                key_id=doc["key_id"],
+                algorithm=doc["algorithm"],
+                value=doc["value"],
+            )
+            try:
+                await self._publisher.publish(self.topic_name, event)
+                await self._collection.update_one(
+                    {"key": doc["key"], "version": doc["version"]},
+                    {"$set": {"published": True}},
+                )
+                retried += 1
+            except Exception as exc:
+                logger.warning(
+                    "Retry publish failed for %s v%s: %s", doc["key"], doc["version"], exc
+                )
+        return retried
 
     async def _verify_chain(self, docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
@@ -216,8 +264,8 @@ class TypedLedger(Generic[TConfig]):
             if not isinstance(raw_notes, str) or not raw_notes.strip():
                 reasons.append("notes_missing_or_invalid")
 
-            ts_iso = _normalize_timestamp(doc["timestamp"])
-            raw = canonical_payload_bytes(
+            ts_iso = self._normalize_timestamp(doc["timestamp"])
+            digest = self._compute_digest(
                 key=doc["key"],
                 version=doc["version"],
                 value=canonical_value,
@@ -226,7 +274,6 @@ class TypedLedger(Generic[TConfig]):
                 timestamp_iso=ts_iso,
                 prev_hash=doc.get("prev_hash"),
             )
-            digest = hashlib.sha256(raw).digest()
             computed_hash = digest.hex()
 
             if doc.get("entry_hash") != computed_hash:
@@ -251,26 +298,78 @@ class TypedLedger(Generic[TConfig]):
 
         return results
 
-    async def get_history(self, key: str) -> list[dict[str, Any]]:
+    async def get_latest(self, key: str) -> LedgerEntry[TConfig] | dict[str, Any] | None:
+        doc = await self._collection.find_one({"key": key}, sort=[("version", -1)])
+        if doc is None:
+            return None
+        clean = dict(doc)
+        clean.pop("_id", None)
+        try:
+            return LedgerEntry[self._config_model].model_validate(clean)
+        except ValidationError:
+            return clean
+
+    async def get_history(self, key: str) -> list[LedgerEntry[TConfig] | dict[str, Any]]:
+        cursor = self._collection.find({"key": key}, sort=[("version", 1)])
+        docs = await cursor.to_list(length=None)
+        out: list[LedgerEntry[TConfig] | dict[str, Any]] = []
+        for doc in docs:
+            clean = dict(doc)
+            clean.pop("_id", None)
+            try:
+                out.append(LedgerEntry[self._config_model].model_validate(clean))
+            except ValidationError:
+                out.append(clean)
+        return out
+
+    async def list_configs(self) -> list[ConfigSummary[TConfig]]:
+        keys = await self._collection.distinct("key")
+        summaries: list[ConfigSummary[TConfig]] = []
+        for key in sorted(keys):
+            doc = await self._collection.find_one({"key": key}, sort=[("version", -1)])
+            if doc is None:
+                continue
+            summaries.append(
+                ConfigSummary(
+                    key=key,
+                    latest_version=doc["version"],
+                    value=doc["value"],
+                    actor=doc["actor"],
+                    timestamp=doc["timestamp"],
+                    key_id=doc["key_id"],
+                    algorithm=doc["algorithm"],
+                    status="unverified",
+                    tamper_reasons=[],
+                )
+            )
+        return summaries
+
+    async def verify_key(self, key: str) -> list[VerifiedLedgerEntry[TConfig]]:
         cursor = self._collection.find({"key": key}, sort=[("version", 1)])
         docs = await cursor.to_list(length=None)
         if not docs:
             return []
         verified = await self._verify_chain(docs)
-        out: list[dict[str, Any]] = []
+        out: list[VerifiedLedgerEntry[TConfig]] = []
         for item in verified:
             doc = dict(item["doc"])
             doc.pop("_id", None)
+            try:
+                entry: LedgerEntry[TConfig] | dict[str, Any] = LedgerEntry[
+                    self._config_model
+                ].model_validate(doc)
+            except ValidationError:
+                entry = doc
             out.append(
-                {
-                    "entry": doc,
-                    "status": item["status"],
-                    "tamper_reasons": item["tamper_reasons"],
-                }
+                VerifiedLedgerEntry[TConfig](
+                    entry=entry,
+                    status=item["status"],
+                    tamper_reasons=item["tamper_reasons"],
+                )
             )
         return out
 
-    async def list_configs(self) -> list[ConfigSummary[TConfig]]:
+    async def verify_all(self) -> list[ConfigSummary[TConfig]]:
         keys = await self._collection.distinct("key")
         summaries: list[ConfigSummary[TConfig]] = []
         for key in sorted(keys):
@@ -282,8 +381,7 @@ class TypedLedger(Generic[TConfig]):
             all_reasons: list[str] = []
             for item in verified:
                 for r in item["tamper_reasons"]:
-                    tag = f"v{item['doc'].get('version')}:{r}"
-                    all_reasons.append(tag)
+                    all_reasons.append(f"v{item['doc'].get('version')}:{r}")
             latest_doc = verified[-1]["doc"]
             status = "valid" if not all_reasons else "tampered"
             summaries.append(
@@ -302,25 +400,3 @@ class TypedLedger(Generic[TConfig]):
         return summaries
 
 
-class LedgerFactory:
-    """Factory for creating typed, signed, event-publishing ledgers."""
-
-    @staticmethod
-    def create(
-        *,
-        db: Any,
-        signer: Signer,
-        publisher: EventPublisher,
-        collection_name: str,
-        config_model: type[TConfig],
-        topic_name: str = "config-changed",
-    ) -> TypedLedger[TConfig]:
-        collection = db[collection_name]
-        return TypedLedger(
-            collection=collection,
-            config_model=config_model,
-            signer=signer,
-            publisher=publisher,
-            collection_name=collection_name,
-            topic_name=topic_name,
-        )

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Generic, Literal, TypeVar
+from typing import Any, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, Field
 
@@ -30,10 +30,11 @@ class LedgerEntry(BaseModel, Generic[TConfig]):
     key_id: str
     algorithm: str
     signature: str
+    published: bool = False
 
 
 class VerifiedLedgerEntry(BaseModel, Generic[TConfig]):
-    entry: LedgerEntry[TConfig]
+    entry: LedgerEntry[TConfig] | dict[str, Any]
     status: Literal["valid", "tampered"]
     tamper_reasons: list[str] = Field(default_factory=list)
 
@@ -46,7 +47,7 @@ class ConfigSummary(BaseModel, Generic[TConfig]):
     timestamp: datetime
     key_id: str
     algorithm: str
-    status: Literal["valid", "tampered"]
+    status: Literal["unverified", "valid", "tampered"] = "unverified"
     tamper_reasons: list[str] = Field(default_factory=list)
 
 

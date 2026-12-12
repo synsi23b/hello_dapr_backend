@@ -118,6 +118,7 @@
     }
     .badge.valid { background: rgba(34, 197, 94, 0.2); color: var(--valid); }
     .badge.tampered { background: rgba(239, 68, 68, 0.2); color: var(--tampered); }
+    .badge.unverified { background: rgba(148, 163, 184, 0.2); color: var(--muted); }
     pre {
       margin: 6px 0 0;
       font-size: 11px;
@@ -143,7 +144,10 @@
     <section class="pane">
       <h2>
         <span>config-ledger (via Dapr Service Invocation)</span>
-        <button class="ghost" onclick="refreshAll()">Refresh</button>
+        <div class="actions" style="margin-top:0">
+          <button class="warn" onclick="verifyConfigs()">Re-verify</button>
+          <button class="ghost" onclick="refreshAll()">Refresh</button>
+        </div>
       </h2>
 
       <div class="grid-form">
@@ -276,6 +280,32 @@
       await refreshAll();
     }
 
+    function renderConfigs(configs) {
+      document.getElementById("configsList").innerHTML = configs.length === 0
+        ? `<div class="card"><pre>No configs yet. Append one above.</pre></div>`
+        : configs.map(c => `
+          <div class="card ${c.status}">
+            <div style="display:flex;justify-content:space-between;align-items:center">
+              <strong>${c.key} (v${c.latest_version})</strong>
+              <span class="badge ${c.status}">${c.status}</span>
+            </div>
+            <pre>actor: ${c.actor} | key_id: ${c.key_id} (${c.algorithm})</pre>
+            ${c.tamper_reasons.length ? `<pre style="color:var(--tampered)">reasons: ${c.tamper_reasons.join(", ")}</pre>` : ""}
+            <pre>${JSON.stringify(c.value, null, 2)}</pre>
+          </div>
+        `).join("");
+    }
+
+    async function verifyConfigs() {
+      document.getElementById("configErr").textContent = "";
+      try {
+        const configs = await api("/api/config/configs/verify", { headers: authHeaders() });
+        renderConfigs(configs);
+      } catch (err) {
+        document.getElementById("configErr").textContent = err.message;
+      }
+    }
+
     async function refreshAll() {
       document.getElementById("configErr").textContent = "";
       const [chaosRes, configRes] = await Promise.allSettled([
@@ -284,20 +314,7 @@
       ]);
 
       if (configRes.status === "fulfilled") {
-        const configs = configRes.value;
-        document.getElementById("configsList").innerHTML = configs.length === 0
-          ? `<div class="card"><pre>No configs yet. Append one above.</pre></div>`
-          : configs.map(c => `
-            <div class="card ${c.status}">
-              <div style="display:flex;justify-content:space-between;align-items:center">
-                <strong>${c.key} (v${c.latest_version})</strong>
-                <span class="badge ${c.status}">${c.status}</span>
-              </div>
-              <pre>actor: ${c.actor} | key_id: ${c.key_id} (${c.algorithm})</pre>
-              ${c.tamper_reasons.length ? `<pre style="color:var(--tampered)">reasons: ${c.tamper_reasons.join(", ")}</pre>` : ""}
-              <pre>${JSON.stringify(c.value, null, 2)}</pre>
-            </div>
-          `).join("");
+        renderConfigs(configRes.value);
       } else {
         document.getElementById("configErr").textContent = configRes.reason.message;
       }

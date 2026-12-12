@@ -11,7 +11,7 @@ from pymongo.errors import DuplicateKeyError
 # Allow importing app.* from config-ledger/
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app.ledger import ConcurrentWriteError, LedgerFactory  # noqa: E402
+from app.ledger import ConcurrentWriteError, TypedLedger  # noqa: E402
 from app.models import AppConfig, ConfigChangedEvent  # noqa: E402
 from app.signing import LocalSigner  # noqa: E402
 
@@ -73,6 +73,13 @@ class InMemoryCollection:
             raise err
         self.docs.append(dict(doc))
 
+    async def update_one(self, filt: dict[str, Any], update: dict[str, Any]) -> None:
+        for doc in self.docs:
+            if all(doc.get(k) == v for k, v in filt.items()):
+                if "$set" in update:
+                    doc.update(update["$set"])
+                return
+
     def find(self, filt: dict[str, Any], sort: list[tuple[str, int]] | None = None) -> InMemoryCursor:
         matches = [dict(d) for d in self.docs if all(d.get(k) == v for k, v in filt.items())]
         if sort:
@@ -103,8 +110,13 @@ class FakeDB:
 class RecordingPublisher:
     def __init__(self) -> None:
         self.events: list[tuple[str, ConfigChangedEvent]] = []
+        self.fail_next: Exception | None = None
 
     async def publish(self, topic: str, event: ConfigChangedEvent) -> None:
+        if self.fail_next is not None:
+            err = self.fail_next
+            self.fail_next = None
+            raise err
         self.events.append((topic, event))
 
 
@@ -131,12 +143,12 @@ class TestTypedLedgerAndSigning(unittest.IsolatedAsyncioTestCase):
             db = FakeDB()
             publisher = RecordingPublisher()
 
-            ledger = LedgerFactory.create(
-                db=db,
+            ledger = TypedLedger(
+                collection=db["app_config_ledger"],
+                config_model=AppConfig,
                 signer=signer,
                 publisher=publisher,
                 collection_name="app_config_ledger",
-                config_model=AppConfig,
             )
             await ledger.ensure_indexes()
 
@@ -153,22 +165,40 @@ class TestTypedLedgerAndSigning(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(v1.notes, "initial rollout")
             self.assertEqual(v2.version, 2)
             self.assertEqual(v2.prev_hash, v1.entry_hash)
+            self.assertTrue(v1.published)
+            self.assertTrue(v2.published)
             self.assertEqual(len(publisher.events), 2)
             self.assertEqual(publisher.events[1][0], "config-changed")
 
-            summaries = await ledger.list_configs()
+            # Fast unverified reads: get_latest, get_history, list_configs
+            latest = await ledger.get_latest("checkout")
+            self.assertIsNotNone(latest)
+            self.assertEqual(latest.version, 2)
+            history = await ledger.get_history("checkout")
+            self.assertEqual([h.version for h in history], [1, 2])
+
+            unverified_summaries = await ledger.list_configs()
+            self.assertEqual(len(unverified_summaries), 1)
+            self.assertEqual(unverified_summaries[0].status, "unverified")
+            self.assertEqual(unverified_summaries[0].tamper_reasons, [])
+
+            # Explicit full-chain verification
+            summaries = await ledger.verify_all()
             self.assertEqual(len(summaries), 1)
             self.assertEqual(summaries[0].status, "valid")
             self.assertEqual(summaries[0].tamper_reasons, [])
             self.assertFalse(hasattr(summaries[0], "notes"))
 
+            key_verified = await ledger.verify_key("checkout")
+            self.assertEqual(len(key_verified), 2)
+            self.assertTrue(all(item.status == "valid" for item in key_verified))
             # Tamper v1 value + notes in MongoDB -> detected as tampered
             col = db["app_config_ledger"]
             original_v1 = dict(col.docs[0])
             col.docs[0]["value"] = {**col.docs[0]["value"], "max_retries": -5}
             col.docs[0]["notes"] = "HACKED"
 
-            tampered_summaries = await ledger.list_configs()
+            tampered_summaries = await ledger.verify_all()
             self.assertEqual(tampered_summaries[0].status, "tampered")
             self.assertTrue(any("schema_violation" in r for r in tampered_summaries[0].tamper_reasons))
             self.assertTrue(any("entry_hash_mismatch" in r for r in tampered_summaries[0].tamper_reasons))
@@ -176,19 +206,19 @@ class TestTypedLedgerAndSigning(unittest.IsolatedAsyncioTestCase):
 
             # Revert v1 -> valid again
             col.docs[0] = original_v1
-            reverted_summaries = await ledger.list_configs()
+            reverted_summaries = await ledger.verify_all()
             self.assertEqual(reverted_summaries[0].status, "valid")
 
             # Break v2 prev_hash -> detected as tampered
             col.docs[1]["prev_hash"] = "corrupted-hash"
-            broken_chain = await ledger.list_configs()
+            broken_chain = await ledger.verify_all()
             self.assertEqual(broken_chain[0].status, "tampered")
             self.assertTrue(any("v2:prev_hash_mismatch" in r for r in broken_chain[0].tamper_reasons))
 
             # Revert v2 prev_hash and simulate Go/Dapr JSON round-trip turning 100.0 -> 100
             col.docs[1]["prev_hash"] = v1.entry_hash
             col.docs[0]["value"] = {**col.docs[0]["value"], "rate_limit_rps": 100}
-            reverted_summaries = await ledger.list_configs()
+            reverted_summaries = await ledger.verify_all()
             self.assertEqual(reverted_summaries[0].status, "valid")
 
     async def test_concurrent_write_bounces_without_publishing(self) -> None:
@@ -196,18 +226,44 @@ class TestTypedLedgerAndSigning(unittest.IsolatedAsyncioTestCase):
             signer = LocalSigner(Path(tmp) / "signing.pem")
             db = FakeDB()
             publisher = RecordingPublisher()
-            ledger = LedgerFactory.create(
-                db=db,
+            ledger = TypedLedger(
+                collection=db["app_config_ledger"],
+                config_model=AppConfig,
                 signer=signer,
                 publisher=publisher,
                 collection_name="app_config_ledger",
-                config_model=AppConfig,
             )
             db["app_config_ledger"].fail_next_insert = DuplicateKeyError("E11000 duplicate key")
             with self.assertRaises(ConcurrentWriteError):
                 await ledger.append("checkout", AppConfig(), actor="alice", notes="late write")
             self.assertEqual(len(publisher.events), 0)
 
+
+    async def test_publish_failure_persists_unpublished_and_retries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            signer = LocalSigner(Path(tmp) / "signing.pem")
+            db = FakeDB()
+            publisher = RecordingPublisher()
+            ledger = TypedLedger(
+                collection=db["app_config_ledger"],
+                config_model=AppConfig,
+                signer=signer,
+                publisher=publisher,
+                collection_name="app_config_ledger",
+            )
+
+            publisher.fail_next = RuntimeError("dapr sidecar down")
+            entry = await ledger.append("checkout", AppConfig(), actor="alice", notes="during outage")
+            self.assertFalse(entry.published)
+            self.assertEqual(len(publisher.events), 0)
+
+            # Background retry picks up published=False and marks published=True
+            retried = await ledger.retry_unpublished()
+            self.assertEqual(retried, 1)
+            self.assertEqual(len(publisher.events), 1)
+            latest = await ledger.get_latest("checkout")
+            self.assertTrue(latest.published)
+            self.assertEqual(await ledger.retry_unpublished(), 0)
 
 if __name__ == "__main__":
     unittest.main()
