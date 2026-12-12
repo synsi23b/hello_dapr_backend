@@ -19,20 +19,32 @@ docker compose up --build
 - `ledger-chaos` Swagger docs (direct HTTP): `http://localhost:8002/docs`
 
 
-## Local dev JWT & Entra ID auth
+## Auth Modes (Local, ACA Easy Auth, AKS Entra ID)
 
-`config-ledger` requires `Authorization: Bearer <token>` on `/configs*` and extracts the ledger **Actor** from the verified token claims.
+`config-ledger` extracts the ledger **Actor** and app registration **roles** on `/configs*`:
 
-- **Local dev (`AUTH_MODE=local`, default)**: mint a token with:
-  ```bash
-  ./scripts/dev-token.py --actor alice@example.com
-  ```
-  Paste it into the split-pane UI's **Bearer JWT** field (or Swagger UI's **Authorize** button).
-- **Azure Entra ID (`AUTH_MODE=entra`)**: set `AUTH_MODE=entra`, `ENTRA_TENANT_ID`, and `ENTRA_CLIENT_ID`.
-## Switch to Azure Key Vault signing
+- **Local dev (`AUTH_MODE=local`, default)**: the split-pane UI sends a spoofed `X-MS-CLIENT-PRINCIPAL` header from its **Actor** and **Roles** fields (no token minting needed). `X-Actor` / `X-Roles` headers and HS256 Bearer tokens (`./scripts/dev-token.py --actor alice@example.com --role Config.Admin`) are also accepted.
+- **ACA Easy Auth (`AUTH_MODE=easyauth`)**: trusts `X-MS-CLIENT-PRINCIPAL` injected by Azure Container Apps ingress.
+- **AKS / direct Entra ID (`AUTH_MODE=entra`)**: verifies `Authorization: Bearer <token>` against Entra JWKS (`ENTRA_TENANT_ID`, `ENTRA_CLIENT_ID`). Set `TRUST_EASY_AUTH=true` to also accept `X-MS-CLIENT-PRINCIPAL` when running behind ACA.
 
-Set `SIGNER_BACKEND=azure`, `AZURE_KEY_VAULT_URL`, and `AZURE_KEY_VAULT_KEY_NAME` (along with `DefaultAzureCredential` environment variables) before starting `config-ledger`.
+## Azure Setup (Existing ACA + Key Vault)
 
+Assuming your Azure Container Apps environment is already running and you need to provision and connect the signing key in Azure Key Vault:
+
+1. **Create an EC P-256 (`ES256`) key in Key Vault** (note: `AzureKeyVaultSigner` uses Key Vault **Keys**, not Certificates):
+   ```bash
+   az keyvault key create \
+     --vault-name <your-kv-name> \
+     --name <your-key-name> \
+     --kty EC --curve P-256
+   ```
+2. **Grant the ACA app's Managed Identity access** (RBAC-enabled Key Vault):
+   - Assign **Key Vault Crypto User** (for `sign`/`verify` + key metadata) on the Key Vault scope to the `config-ledger` Container App's system- or user-assigned Managed Identity.
+3. **Configure `config-ledger` environment variables** in ACA:
+   - `SIGNER_BACKEND=azure`
+   - `AZURE_KEY_VAULT_URL=https://<your-kv-name>.vault.azure.net/`
+   - `AZURE_KEY_VAULT_KEY_NAME=<your-key-name>`
+   - `AUTH_MODE=easyauth` (if ACA Easy Auth is enabled) or `AUTH_MODE=entra` + `ENTRA_TENANT_ID` + `ENTRA_CLIENT_ID`
 ## Ledger Mechanics, Signing & Proof of Security
 
 ### Append-Only Hash Chain & Transactions
@@ -51,7 +63,7 @@ Set `SIGNER_BACKEND=azure`, `AZURE_KEY_VAULT_URL`, and `AZURE_KEY_VAULT_KEY_NAME
 
 ### What Tampering Is Detected (Proof of Security)
 
-On every `GET /configs` and `GET /configs/{key}/history`, `config-ledger` replays the full chain from `v1` and flags:
+On `GET /configs/verify` and `GET /configs/{key}/verify` (triggered via **Re-verify** in the UI), `config-ledger` replays the full chain from `v1` and flags:
 
 - **Value / Notes / Actor / Timestamp mutation** → `entry_hash_mismatch` + `signature_invalid` (and `schema_violation` if Pydantic constraints are broken).
 - **Broken chain (`prev_hash` altered)** → `prev_hash_mismatch` + `entry_hash_mismatch` + `signature_invalid`.
