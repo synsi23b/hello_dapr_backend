@@ -1,35 +1,42 @@
 services:
   mongodb:
     image: mongo:9
-    command: ["mongod", "--replSet", "rs0", "--bind_ip_all"]
     ports:
       - "27017:27017"
     volumes:
       - mongo_data:/data/db
     healthcheck:
-      test:
-        [
-          "CMD",
-          "mongosh",
-          "--quiet",
-          "--eval",
-          "try { rs.status().ok } catch (e) { rs.initiate({_id: 'rs0', members: [{_id: 0, host: 'mongodb:27017'}]}) }",
-        ]
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.runCommand({ ping: 1 }).ok"]
       interval: 5s
       timeout: 5s
       retries: 10
+
   redis:
-    image: redis:7-alpine
+    image: redis:7.4-alpine
     ports:
       - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
 
-  azurite:
-    image: mcr.microsoft.com/azure-storage/azurite:latest
-    command: ["azurite-blob", "--blobHost", "0.0.0.0", "--blobPort", "10000"]
-    ports:
-      - "10000:10000"
+  init-keys:
+    build: ./config-ledger
+    command: ["python", "-m", "app.init_keys"]
+    restart: "no"
+    environment:
+      APP_ID: config-ledger
+      LEDGER_ID: app_config_ledger
+      SIGNING_KEY_PATH: /data/keys/config-ledger.pem
+      PUBLIC_KEY_EXPORT_PATH: /data/public-keys/config-ledger.pub.pem
+      ALLOWLIST_PATH: /data/config/allowlist.json
+      CHECKPOINT_DIR: /data/checkpoint-store
     volumes:
-      - azurite_data:/data
+      - signing_keys:/data/keys
+      - public_keys:/data/public-keys
+      - checkpoint_config:/data/config
+      - checkpoint_data:/data/checkpoint-store
 
   config-ledger:
     build: ./config-ledger
@@ -39,19 +46,18 @@ services:
       - signing_keys:/data/keys
       - public_keys:/data/public-keys
     environment:
-      MONGO_URI: mongodb://mongodb:27017/?replicaSet=rs0
+      MONGO_URI: mongodb://mongodb:27017/
       MONGO_DB: hello_dapr
+      APP_ID: config-ledger
+      LEDGER_ID: app_config_ledger
       DAPR_HTTP_URL: http://localhost:3500
       DAPR_PUBSUB_NAME: pubsub
-      APP_ID: config-ledger
       LEDGER_TOPIC: ledger-entries
-      LEDGER_MODULE_VERSION: "0.2.0"
-      SIGNER_BACKEND: ${SIGNER_BACKEND:-local}
-      LOCAL_SIGNING_KEY_PATH: /data/keys/signing_key.pem
-      LOCAL_PUBLIC_KEY_EXPORT_PATH: /data/public-keys/local-es256.pub.pem
-      AZURE_KEY_VAULT_URL: ${AZURE_KEY_VAULT_URL:-}
-      AZURE_KEY_VAULT_KEY_NAME: ${AZURE_KEY_VAULT_KEY_NAME:-}
-      AUTH_MODE: ${AUTH_MODE:-local}
+      LOCAL_SIGNING_KEY_PATH: /data/keys/config-ledger.pem
+      LOCAL_PUBLIC_KEY_PATH: /data/public-keys/config-ledger.pub.pem
+      OUTBOX_RETRY_INTERVAL_SECONDS: "5"
+      ATTEST_INTERVAL_SECONDS: "15"
+      AUTH_MODE: ${AUTH_MODE:-insecure-headers}
       DEV_JWT_SECRET: ${DEV_JWT_SECRET:-dev-local-secret-change-me-32-bytes!}
       DEV_JWT_AUDIENCE: ${DEV_JWT_AUDIENCE:-hello-dapr-backend}
       DEV_JWT_ISSUER: ${DEV_JWT_ISSUER:-https://dev-local-issuer}
@@ -61,10 +67,12 @@ services:
       mongodb:
         condition: service_healthy
       redis:
-        condition: service_started
+        condition: service_healthy
+      init-keys:
+        condition: service_completed_successfully
 
   config-ledger-dapr:
-    image: daprio/daprd:1.14.4
+    image: daprio/daprd:1.15.4
     command:
       [
         "./daprd",
@@ -88,8 +96,10 @@ services:
     build: ./ledger-chaos
     ports:
       - "8002:8000"
+    volumes:
+      - signing_keys:/data/keys:ro
     environment:
-      MONGO_URI: mongodb://mongodb:27017/?replicaSet=rs0
+      MONGO_URI: mongodb://mongodb:27017/
       MONGO_DB: hello_dapr
       LEDGER_COLLECTION: app_config_ledger
       TARGET_APP_ID: config-ledger
@@ -97,14 +107,17 @@ services:
       DAPR_HTTP_URL: http://localhost:3500
       DAPR_PUBSUB_NAME: pubsub
       DAPR_STATESTORE_NAME: statestore
+      SIGNING_KEY_PATH: /data/keys/config-ledger.pem
     depends_on:
       mongodb:
         condition: service_healthy
       redis:
-        condition: service_started
+        condition: service_healthy
+      init-keys:
+        condition: service_completed_successfully
 
   ledger-chaos-dapr:
-    image: daprio/daprd:1.14.4
+    image: daprio/daprd:1.15.4
     command:
       [
         "./daprd",
@@ -125,32 +138,53 @@ services:
       - redis
 
   ledger-checkpoint:
-    build: ./ledger-checkpoint
+    image: ghcr.io/synsi23b/dapr-ledger-checkpoint:0.2.0
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "8003:8000"
     volumes:
       - public_keys:/data/public-keys:ro
+      - checkpoint_config:/data/config:ro
+      - checkpoint_data:/data/checkpoint-store
     environment:
+      CHECKPOINT_STORAGE_BACKEND: file
+      CHECKPOINT_DIR: /data/checkpoint-store
+      KEY_RESOLVER_BACKEND: local
+      LOCAL_PUBLIC_KEY_PATH: /data/public-keys
+      ALLOWLIST_PATH: /data/config/allowlist.json
       DAPR_PUBSUB_NAME: pubsub
       LEDGER_TOPIC: ledger-entries
-      AZURE_STORAGE_CONNECTION_STRING: ${AZURE_STORAGE_CONNECTION_STRING:-DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://azurite:10000/devstoreaccount1;}
-      KEY_RESOLVER_BACKEND: ${KEY_RESOLVER_BACKEND:-local}
-      LOCAL_PUBLIC_KEY_PATH: /data/public-keys/local-es256.pub.pem
-      ALLOWLIST_JSON: ${ALLOWLIST_JSON:-{"allow_all_local":true,"expected_start_versions":{"config-ledger/app_config_ledger/*":1}}}
-      AUTH_MODE: ${AUTH_MODE:-local}
-      DEV_JWT_SECRET: ${DEV_JWT_SECRET:-dev-local-secret-change-me-32-bytes!}
-      DEV_JWT_AUDIENCE: ${DEV_JWT_AUDIENCE:-hello-dapr-backend}
-      DEV_JWT_ISSUER: ${DEV_JWT_ISSUER:-https://dev-local-issuer}
-      ENTRA_TENANT_ID: ${ENTRA_TENANT_ID:-}
-      ENTRA_CLIENT_ID: ${ENTRA_CLIENT_ID:-}
+      APP_API_TOKEN: ${CHECKPOINT_APP_API_TOKEN:-local-dapr-app-token}
+      AUTH_MODE: ${AUTH_MODE:-insecure-headers}
+      DAPR_LEDGER_INSECURE_DEV: "1"
+      ATTESTATION_CLOCK_SKEW_SECONDS: "3"
+      GAP_TIMEOUT_SECONDS: "10"
+      ALLOWLIST_RELOAD_INTERVAL_SECONDS: "2"
+      LOCAL_PUBLIC_KEY_RELOAD_INTERVAL_SECONDS: "2"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "/app/.venv/bin/python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)",
+        ]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+      start_period: 2s
     depends_on:
-      azurite:
-        condition: service_started
+      init-keys:
+        condition: service_completed_successfully
       redis:
-        condition: service_started
+        condition: service_healthy
 
   ledger-checkpoint-dapr:
-    image: daprio/daprd:1.14.4
+    image: daprio/daprd:1.15.4
     command:
       [
         "./daprd",
@@ -163,12 +197,16 @@ services:
         "-resources-path",
         "/components",
       ]
+    environment:
+      APP_API_TOKEN: ${CHECKPOINT_APP_API_TOKEN:-local-dapr-app-token}
     volumes:
       - ./dapr/components:/components:ro
     network_mode: "service:ledger-checkpoint"
     depends_on:
-      - ledger-checkpoint
-      - redis
+      ledger-checkpoint:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
 
   nginx:
     build: ./nginx
@@ -184,6 +222,7 @@ services:
 
 volumes:
   mongo_data:
-  azurite_data:
   signing_keys:
   public_keys:
+  checkpoint_config:
+  checkpoint_data:

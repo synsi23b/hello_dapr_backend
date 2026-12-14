@@ -3,70 +3,114 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>hello_dapr_backend — Config Ledger &amp; Chaos</title>
+  <title>hello_dapr_backend — WORM Checkpointer &amp; Chaos Dashboard</title>
   <style>
     :root {
-      --bg: #0f172a;
-      --panel: #1e293b;
-      --border: #334155;
+      --bg: #0b1120;
+      --panel: #131c31;
+      --panel-2: #0f172a;
+      --border: #293548;
       --text: #e2e8f0;
       --muted: #94a3b8;
       --accent: #38bdf8;
       --valid: #22c55e;
       --tampered: #ef4444;
       --warn: #f59e0b;
+      --purple: #a78bfa;
     }
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
       background: var(--bg);
       color: var(--text);
+      line-height: 1.4;
     }
     header {
-      padding: 14px 20px;
+      padding: 12px 20px;
       border-bottom: 1px solid var(--border);
+      background: rgba(19, 28, 49, 0.9);
+      backdrop-filter: blur(8px);
+      position: sticky;
+      top: 0;
+      z-index: 20;
       display: flex;
       justify-content: space-between;
       align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
     }
-    header h1 { margin: 0; font-size: 16px; }
-    header .links a {
-      color: var(--accent);
-      text-decoration: none;
-      margin-left: 14px;
-      font-size: 13px;
-    }
-    .split {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 16px;
+    header h1 { margin: 0; font-size: 16px; letter-spacing: -0.01em; }
+    header .sub { font-size: 12px; color: var(--muted); }
+    header .links { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+    header .links a { color: var(--accent); text-decoration: none; font-size: 12px; }
+    .container {
       padding: 16px;
-      min-height: calc(100vh - 54px);
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      max-width: 1600px;
+      margin: 0 auto;
     }
-    .pane {
+    .panel {
       background: var(--panel);
       border: 1px solid var(--border);
-      border-radius: 8px;
+      border-radius: 10px;
       padding: 16px;
       display: flex;
       flex-direction: column;
       gap: 14px;
     }
-    .pane h2 {
-      margin: 0;
-      font-size: 15px;
+    .panel-head {
       display: flex;
       justify-content: space-between;
       align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+    .panel-head h2 { margin: 0; font-size: 15px; display: flex; align-items: center; gap: 8px; }
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 10px;
+    }
+    .kpi {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+    .kpi.alert-red { border-color: var(--tampered); background: rgba(239, 68, 68, 0.08); }
+    .kpi.alert-warn { border-color: var(--warn); background: rgba(245, 158, 11, 0.08); }
+    .kpi.alert-good { border-color: rgba(34, 197, 94, 0.45); }
+    .kpi-label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .kpi-value { font-size: 22px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
+    .kpi-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+    .witness-grid {
+      display: grid;
+      grid-template-columns: 1.1fr 1fr;
+      gap: 14px;
+    }
+    .split {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+    }
+    @media (max-width: 1024px) {
+      .witness-grid, .split { grid-template-columns: 1fr; }
+    }
+    .scroll-box {
+      max-height: 430px;
+      overflow-y: auto;
+      padding-right: 4px;
     }
     .grid-form {
       display: grid;
       grid-template-columns: 1fr 1fr;
       gap: 8px;
-      background: rgba(15, 23, 42, 0.5);
+      background: var(--panel-2);
       padding: 12px;
-      border-radius: 6px;
+      border-radius: 8px;
       border: 1px solid var(--border);
     }
     label { font-size: 12px; color: var(--muted); display: flex; flex-direction: column; gap: 4px; }
@@ -74,139 +118,261 @@
       background: var(--bg);
       color: var(--text);
       border: 1px solid var(--border);
-      border-radius: 4px;
+      border-radius: 5px;
       padding: 6px 8px;
       font-size: 13px;
     }
     .row-checks {
       grid-column: 1 / -1;
       display: flex;
-      gap: 16px;
+      gap: 14px;
       align-items: center;
+      flex-wrap: wrap;
     }
     .row-checks label { flex-direction: row; align-items: center; gap: 6px; color: var(--text); }
     button {
       background: var(--accent);
-      color: #0f172a;
+      color: #0b1120;
       border: none;
-      border-radius: 4px;
-      padding: 7px 12px;
+      border-radius: 5px;
+      padding: 6px 11px;
       font-weight: 600;
       font-size: 12px;
       cursor: pointer;
     }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
     button.danger { background: var(--tampered); color: #fff; }
-    button.warn { background: var(--warn); color: #0f172a; }
-    button.good { background: var(--valid); color: #0f172a; }
+    button.warn { background: var(--warn); color: #0b1120; }
+    button.good { background: var(--valid); color: #0b1120; }
+    button.purple { background: var(--purple); color: #0b1120; }
     button.ghost { background: transparent; color: var(--accent); border: 1px solid var(--border); }
     .card {
-      background: rgba(15, 23, 42, 0.55);
+      background: var(--panel-2);
       border: 1px solid var(--border);
-      border-radius: 6px;
+      border-radius: 7px;
       padding: 10px 12px;
       margin-bottom: 8px;
     }
-    .card.tampered { border-color: var(--tampered); }
-    .card.valid { border-color: rgba(34, 197, 94, 0.45); }
+    .card.tampered, .card.halted { border-color: var(--tampered); }
+    .card.valid, .card.active { border-color: rgba(34, 197, 94, 0.45); }
+    .card.warn { border-color: var(--warn); }
     .badge {
       display: inline-block;
-      padding: 2px 7px;
+      padding: 2px 8px;
       border-radius: 999px;
       font-size: 11px;
       font-weight: 700;
       text-transform: uppercase;
+      letter-spacing: 0.03em;
     }
-    .badge.valid { background: rgba(34, 197, 94, 0.2); color: var(--valid); }
-    .badge.tampered { background: rgba(239, 68, 68, 0.2); color: var(--tampered); }
+    .badge.valid, .badge.active, .badge.ready { background: rgba(34, 197, 94, 0.18); color: var(--valid); }
+    .badge.tampered, .badge.halted, .badge.degraded { background: rgba(239, 68, 68, 0.2); color: var(--tampered); }
+    .badge.warn, .badge.dropped { background: rgba(245, 158, 11, 0.2); color: var(--warn); }
     .badge.unverified { background: rgba(148, 163, 184, 0.2); color: var(--muted); }
+    .badge.attest { background: rgba(167, 139, 250, 0.2); color: var(--purple); }
+    .badge.degraded { animation: pulse 1.6s infinite; }
+    @keyframes pulse {
+      0%, 100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.4); }
+      50% { box-shadow: 0 0 0 6px rgba(239, 68, 68, 0); }
+    }
     pre {
       margin: 6px 0 0;
       font-size: 11px;
       color: var(--muted);
       white-space: pre-wrap;
       word-break: break-word;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     }
-    .actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
-    .err { color: var(--tampered); font-size: 12px; }
+    .actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; align-items: center; }
+    .pill-row { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 6px; }
+    .ver-pill {
+      background: rgba(56, 189, 248, 0.14);
+      color: var(--accent);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      border-radius: 4px;
+      padding: 2px 7px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .ver-pill.selected { background: var(--accent); color: #0b1120; }
+    .callout-halt {
+      margin-top: 6px;
+      padding: 6px 8px;
+      border-radius: 5px;
+      background: rgba(239, 68, 68, 0.14);
+      border: 1px solid rgba(239, 68, 68, 0.4);
+      color: #fecaca;
+      font-size: 12px;
+    }
+    .banner {
+      padding: 8px 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      border: 1px solid var(--border);
+      background: rgba(56, 189, 248, 0.08);
+    }
+    .banner.err { border-color: var(--tampered); background: rgba(239, 68, 68, 0.12); color: #fecaca; }
+    .banner.ok { border-color: rgba(34, 197, 94, 0.45); background: rgba(34, 197, 94, 0.1); color: #bbf7d0; }
+    .banner.warn { border-color: var(--warn); background: rgba(245, 158, 11, 0.12); color: #fde68a; }
+    .attack-group {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .group-title { font-size: 11px; font-weight: 700; text-transform: uppercase; color: var(--muted); letter-spacing: 0.04em; }
+    details summary { cursor: pointer; font-size: 11px; color: var(--accent); margin-top: 6px; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
   </style>
 </head>
 <body>
   <header>
-    <h1>hello_dapr_backend — Configuration Ledger &amp; Chaos Split Pane</h1>
+    <div>
+      <h1>hello_dapr_backend — dapr-ledger Witness &amp; Chaos Console</h1>
+      <div class="sub">Producer (<code>dapr-ledger[mongo]</code>) &bull; Prebuilt GHCR Checkpointer (<code>dapr-ledger-checkpoint:0.2.0</code>) &bull; Local ES256 Keys</div>
+    </div>
     <div class="links">
-      <a href="http://localhost:8001/docs" target="_blank">config-ledger Swagger</a>
-      <a href="http://localhost:8002/docs" target="_blank">ledger-chaos Swagger</a>
+      <label style="flex-direction:row;align-items:center;gap:6px;color:var(--text);cursor:pointer">
+        <input id="autoRefresh" type="checkbox" checked onchange="toggleAutoRefresh()" />
+        Auto-refresh (2.5s)
+      </label>
+      <button class="ghost" onclick="refreshAll()">Refresh Now</button>
+      <a href="http://localhost:8001/docs" target="_blank">config-ledger API</a>
+      <a href="http://localhost:8002/docs" target="_blank">ledger-chaos API</a>
+      <a href="http://localhost:8003/docs" target="_blank">checkpointer API</a>
     </div>
   </header>
 
-  <main class="split">
-    <!-- LEFT PANE: config-ledger (no notes displayed, no tamper controls) -->
-    <section class="pane">
-      <h2>
-        <span>config-ledger (via Dapr Service Invocation)</span>
-        <div class="actions" style="margin-top:0">
-          <button class="warn" onclick="verifyConfigs()">Re-verify</button>
-          <button class="ghost" onclick="refreshAll()">Refresh</button>
-        </div>
-      </h2>
-
-      <div class="grid-form">
-        <label>Actor (local dev Easy Auth header)
-          <input id="fActor" value="alice@example.com" oninput="saveIdentity()" />
-        </label>
-        <label>Roles (comma-separated)
-          <input id="fRoles" value="Config.Admin" oninput="saveIdentity()" />
-        </label>
+  <main class="container">
+    <!-- TOP HERO: CHECKPOINTER WITNESS STATE DASHBOARD -->
+    <section class="panel" id="witnessSection">
+      <div class="panel-head">
+        <h2>
+          <span>WORM Checkpointer Witness State</span>
+          <span id="cpReadyBadge" class="badge unverified">CONNECTING...</span>
+        </h2>
+        <div class="sub" id="cpTimestamps">Waiting for checkpointer metrics...</div>
       </div>
 
-      <form class="grid-form" id="writeForm" onsubmit="submitConfig(event)">
-        <label>Config Key
-          <input id="fKey" value="checkout" required />
-        </label>
-        <label>Log Level
-          <select id="fLogLevel">
-            <option>DEBUG</option>
-            <option selected>INFO</option>
-            <option>WARNING</option>
-            <option>ERROR</option>
-          </select>
-        </label>
-        <label>Max Retries (0-20)
-          <input id="fRetries" type="number" min="0" max="20" value="3" required />
-        </label>
-        <label>Rate Limit RPS
-          <input id="fRps" type="number" step="0.1" min="0.1" max="10000" value="100" required />
-        </label>
-        <label style="grid-column:1 / -1">Ledger Notes (required, stored in DB only)
-          <input id="fNotes" value="initial rollout" required />
-        </label>
-        <div class="row-checks">
-          <label><input id="fEnabled" type="checkbox" checked /> Enabled</label>
-          <label><input id="fMaint" type="checkbox" /> Maintenance Mode</label>
-          <button type="submit" style="margin-left:auto">Append &amp; Sign Version</button>
+      <div id="cpErr" class="banner err" style="display:none"></div>
+
+      <div class="kpi-grid" id="cpKpis"></div>
+
+      <div class="witness-grid">
+        <div>
+          <div class="panel-head" style="margin-bottom:8px">
+            <strong style="font-size:13px">Stream Cursors (WORM Witness Heads)</strong>
+            <span class="sub" id="cursorCountLabel">0 streams</span>
+          </div>
+          <div id="cursorsList" class="scroll-box"></div>
+          <div id="checkpointDetailBox" style="margin-top:8px"></div>
         </div>
-      </form>
-      <div id="configErr" class="err"></div>
-      <div id="configsList"></div>
+
+        <div>
+          <div class="panel-head" style="margin-bottom:8px">
+            <strong style="font-size:13px">Security Incidents</strong>
+            <span class="sub" id="incidentCountLabel">0 incidents</span>
+          </div>
+          <div id="incidentsList" class="scroll-box"></div>
+        </div>
+      </div>
     </section>
 
-    <!-- RIGHT PANE: ledger-chaos (history values + notes + tamper controls) -->
-    <section class="pane">
-      <h2>
-        <span>ledger-chaos (DB History, Tamper Controls &amp; Pub/Sub)</span>
-        <button class="ghost" onclick="refreshAll()">Refresh</button>
-      </h2>
+    <!-- BOTTOM SPLIT PANE: PRODUCER & CHAOS -->
+    <div class="split">
+      <!-- LEFT PANE: config-ledger -->
+      <section class="panel">
+        <div class="panel-head">
+          <h2>config-ledger (Producer)</h2>
+          <div class="actions" style="margin-top:0">
+            <button class="warn" onclick="verifyConfigs()">Re-verify All</button>
+            <button class="purple" onclick="attestHeads()">Attest Heads Now</button>
+          </div>
+        </div>
 
-      <div>
-        <strong style="font-size:13px">Ledger History &amp; Tamper Controls</strong>
-        <div id="ledgerHistoryList" style="margin-top:6px"></div>
-      </div>
+        <div class="grid-form">
+          <label>Actor (Easy Auth header)
+            <input id="fActor" value="alice@example.com" oninput="saveIdentity()" />
+          </label>
+          <label>Roles (comma-separated)
+            <input id="fRoles" value="Config.Admin" oninput="saveIdentity()" />
+          </label>
+        </div>
 
-      <div>
-        <strong style="font-size:13px">Received ConfigChanged Events (Dapr Pub/Sub)</strong>
-        <div id="eventsList" style="margin-top:6px"></div>
-      </div>
-    </section>
+        <form class="grid-form" id="writeForm" onsubmit="submitConfig(event)">
+          <label>Stream Key (Config Key)
+            <input id="fKey" value="checkout" required />
+          </label>
+          <label>Log Level
+            <select id="fLogLevel">
+              <option>DEBUG</option>
+              <option selected>INFO</option>
+              <option>WARNING</option>
+              <option>ERROR</option>
+            </select>
+          </label>
+          <label>Max Retries (0-20)
+            <input id="fRetries" type="number" min="0" max="20" value="3" required />
+          </label>
+          <label>Rate Limit RPS
+            <input id="fRps" type="number" step="0.1" min="0.1" max="10000" value="100" required />
+          </label>
+          <label style="grid-column:1 / -1">Ledger Notes (required, signed in payload)
+            <input id="fNotes" value="initial rollout" required />
+          </label>
+          <div class="row-checks">
+            <label><input id="fEnabled" type="checkbox" checked /> Enabled</label>
+            <label><input id="fMaint" type="checkbox" /> Maintenance Mode</label>
+            <button type="submit" style="margin-left:auto">Append &amp; Sign Version</button>
+          </div>
+        </form>
+
+        <div id="configFeedback" class="banner" style="display:none"></div>
+        <div id="configsList"></div>
+      </section>
+
+      <!-- RIGHT PANE: ledger-chaos -->
+      <section class="panel">
+        <div class="panel-head">
+          <h2>ledger-chaos (Protocol Attacks &amp; DB Tampering)</h2>
+          <button class="danger" id="btnChaosSuite" onclick="unleashChaosSuite()">Unleash Chaos Suite</button>
+        </div>
+
+        <div class="attack-group">
+          <div class="panel-head">
+            <span class="group-title">Checkpointer Protocol Attacks (Dapr Pub/Sub &rarr; ledger-entries)</span>
+            <label style="flex-direction:row;align-items:center;gap:6px">
+              Target Stream:
+              <input id="attackStreamInput" value="checkout" list="knownStreamsList" style="width:140px;padding:4px 6px;font-size:12px" />
+              <datalist id="knownStreamsList"></datalist>
+            </label>
+          </div>
+          <div class="actions" style="margin-top:0">
+            <button class="warn" onclick="runAttack('bad-signature')" title="Corrupts 1 byte of signature -> DROP, non-halting">Bad Signature</button>
+            <button class="warn" onclick="runAttack('untrusted-key')" title="Signs with rogue P-256 key -> DROP, non-halting">Untrusted Key</button>
+            <button class="warn" onclick="runAttack('spoof-app')" title="Claims app_id=evil-app -> DROP, non-halting">Spoof App</button>
+            <button class="purple" onclick="runAttack('version-gap', {skip: 2})" title="Publishes v(N+2) -> RETRY & gap timeout">Version Gap (+2)</button>
+            <button class="danger" onclick="runAttack('fork')" title="Compromised key signs conflicting payload at latest version -> HALTS STREAM">Signed Fork (Halts!)</button>
+            <button class="danger" onclick="runAttack('bad-prev-hash')" title="Compromised key signs wrong prev_hash -> HALTS STREAM">Bad prev_hash (Halts!)</button>
+          </div>
+          <div id="chaosFeedback" class="banner" style="display:none"></div>
+        </div>
+
+        <div>
+          <strong style="font-size:13px">MongoDB Ledger History &amp; Reversible DB Attacks</strong>
+          <div id="ledgerHistoryList" style="margin-top:8px"></div>
+        </div>
+
+        <div>
+          <strong style="font-size:13px">Recent Dapr Pub/Sub Events (<code>ledger-entries</code>)</strong>
+          <div id="eventsList" class="scroll-box" style="margin-top:8px;max-height:240px"></div>
+        </div>
+      </section>
+    </div>
   </main>
 
   <script>
@@ -214,13 +380,26 @@
     const rolesInput = document.getElementById("fRoles");
     actorInput.value = localStorage.getItem("hello_dapr_actor") || "alice@example.com";
     rolesInput.value = localStorage.getItem("hello_dapr_roles") || "Config.Admin";
+
+    let selectedCheckpoint = null;
+    let pollTimer = null;
+
+    function esc(val) {
+      return String(val ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
     function saveIdentity() {
       localStorage.setItem("hello_dapr_actor", actorInput.value.trim());
       localStorage.setItem("hello_dapr_roles", rolesInput.value.trim());
     }
+
     function authHeaders(extra = {}) {
-      const actor = actorInput.value.trim();
-      if (!actor) return extra;
+      const actor = actorInput.value.trim() || "alice@example.com";
       const roles = rolesInput.value.split(",").map(r => r.trim()).filter(Boolean);
       const claims = [
         { typ: "preferred_username", val: actor },
@@ -230,18 +409,35 @@
       return { ...extra, "X-MS-CLIENT-PRINCIPAL": principal };
     }
 
+    function setBanner(id, kind, html) {
+      const el = document.getElementById(id);
+      if (!html) {
+        el.style.display = "none";
+        el.innerHTML = "";
+        return;
+      }
+      el.className = `banner ${kind}`;
+      el.innerHTML = html;
+      el.style.display = "block";
+    }
+
     async function api(path, opts = {}) {
       const res = await fetch(path, opts);
       const text = await res.text();
       let data = null;
       try { data = text ? JSON.parse(text) : null; } catch { data = text; }
-      if (!res.ok) throw new Error(typeof data === "object" && data?.detail ? JSON.stringify(data.detail) : text || res.statusText);
+      if (!res.ok) {
+        const msg = (typeof data === "object" && data?.detail)
+          ? (typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail))
+          : (text || res.statusText);
+        throw new Error(msg);
+      }
       return data;
     }
 
     async function submitConfig(e) {
       e.preventDefault();
-      document.getElementById("configErr").textContent = "";
+      setBanner("configFeedback", "", "");
       const key = document.getElementById("fKey").value.trim();
       const body = {
         notes: document.getElementById("fNotes").value.trim(),
@@ -254,125 +450,433 @@
         }
       };
       try {
-        await api(`/api/config/configs/${encodeURIComponent(key)}`, {
+        const entry = await api(`/api/config/configs/${encodeURIComponent(key)}`, {
           method: "POST",
           headers: authHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify(body)
         });
-        await new Promise(r => setTimeout(r, 250));
+        document.getElementById("attackStreamInput").value = key;
+        setBanner("configFeedback", "ok", `Appended <strong>${esc(entry.stream_key)}</strong> v${esc(entry.version)} (hash <code>${esc(entry.entry_hash.slice(0, 12))}...</code>)`);
+        await new Promise(r => setTimeout(r, 300));
         await refreshAll();
       } catch (err) {
-        document.getElementById("configErr").textContent = err.message;
+        setBanner("configFeedback", "err", esc(err.message));
       }
     }
 
-    async function tamperValue(key, version) {
-      await api("/api/chaos/chaos/tamper-value", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ key, version, tampered_notes: "HACKED_BY_BAD_ACTOR", tampered_maintenance_mode: true })
-      });
-      await refreshAll();
+    async function verifyConfigs() {
+      setBanner("configFeedback", "", "");
+      try {
+        const configs = await api("/api/config/configs/verify", { headers: authHeaders() });
+        renderConfigs(configs);
+        const tampered = configs.filter(c => c.status === "tampered").length;
+        setBanner(
+          "configFeedback",
+          tampered ? "err" : "ok",
+          tampered
+            ? `Verification found <strong>${tampered}</strong> tampered stream(s)!`
+            : `All ${configs.length} stream(s) passed full ES256 + JCS chain verification.`
+        );
+      } catch (err) {
+        setBanner("configFeedback", "err", esc(err.message));
+      }
     }
 
-    async function tamperChain(key, version) {
-      await api("/api/chaos/chaos/tamper-chain", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ key, version })
-      });
-      await refreshAll();
+    async function safeReadStream(key) {
+      try {
+        const entry = await api(`/api/config/configs/${encodeURIComponent(key)}`, { headers: authHeaders() });
+        setBanner("configFeedback", "ok", `Safe read <strong>${esc(key)}</strong> verified up to v${esc(entry.version)} (<code>${esc(entry.entry_hash.slice(0, 12))}...</code>).`);
+      } catch (err) {
+        setBanner("configFeedback", "err", `Safe read <strong>${esc(key)}</strong> blocked: ${esc(err.message)}`);
+      }
     }
 
-    async function revertTamper(key, version) {
-      await api("/api/chaos/chaos/revert", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ key, version })
-      });
-      await refreshAll();
+    async function attestHeads() {
+      try {
+        const res = await api("/api/config/configs/attest", {
+          method: "POST",
+          headers: authHeaders()
+        });
+        if (res.rollback_detected_locally) {
+          setBanner("configFeedback", "err", `Attestation published, and producer caught local rollback: ${esc(res.reasons.join(", "))}`);
+        } else {
+          setBanner("configFeedback", "ok", `Published ${esc(res.published)} signed Head Attestation event(s) to <code>ledger-entries</code>.`);
+        }
+        await new Promise(r => setTimeout(r, 300));
+        await refreshAll();
+      } catch (err) {
+        setBanner("configFeedback", "err", esc(err.message));
+      }
+    }
+
+    async function runAttack(kind, extraBody = {}) {
+      const streamKey = document.getElementById("attackStreamInput").value.trim();
+      if (!streamKey) {
+        setBanner("chaosFeedback", "err", "Enter a target stream key first.");
+        return;
+      }
+      try {
+        const res = await api(`/api/chaos/chaos/attack/${kind}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ stream_key: streamKey, ...extraBody })
+        });
+        setBanner(
+          "chaosFeedback",
+          "warn",
+          `<strong>${esc(res.action)}</strong> on <code>${esc(res.stream_key)}</code> v${esc(res.version)} &rarr; ${esc(res.expected_checkpointer_effect)}`
+        );
+        await new Promise(r => setTimeout(r, 350));
+        await refreshAll();
+      } catch (err) {
+        setBanner("chaosFeedback", "err", esc(err.message));
+      }
+    }
+
+    async function unleashChaosSuite() {
+      const btn = document.getElementById("btnChaosSuite");
+      const streamKey = document.getElementById("attackStreamInput").value.trim() || "checkout";
+      btn.disabled = true;
+      try {
+        // Ensure at least 1 entry exists on the target stream before running fork
+        try {
+          await api(`/api/config/configs/${encodeURIComponent(streamKey)}`, { headers: authHeaders() });
+        } catch {
+          await api(`/api/config/configs/${encodeURIComponent(streamKey)}`, {
+            method: "POST",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({
+              notes: "chaos suite seed",
+              value: { enabled: true, log_level: "INFO", max_retries: 3, rate_limit_rps: 100, maintenance_mode: false }
+            })
+          });
+          await new Promise(r => setTimeout(r, 400));
+        }
+        for (const kind of ["bad-signature", "untrusted-key", "spoof-app", "fork"]) {
+          await runAttack(kind);
+          await new Promise(r => setTimeout(r, 450));
+        }
+      } catch (err) {
+        setBanner("chaosFeedback", "err", esc(err.message));
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function tamperValue(streamKey, version) {
+      try {
+        await api("/api/chaos/chaos/tamper-value", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ stream_key: streamKey, version, tampered_notes: "HACKED_BY_BAD_ACTOR", tampered_maintenance_mode: true })
+        });
+        setBanner("chaosFeedback", "warn", `Mutated MongoDB payload &amp; notes on <strong>${esc(streamKey)} v${version}</strong>. Click <em>Re-verify All</em> on the left to detect.`);
+        await refreshAll();
+      } catch (err) {
+        setBanner("chaosFeedback", "err", esc(err.message));
+      }
+    }
+
+    async function tamperChain(streamKey, version) {
+      try {
+        await api("/api/chaos/chaos/tamper-chain", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ stream_key: streamKey, version })
+        });
+        setBanner("chaosFeedback", "warn", `Corrupted <code>prev_hash</code> in MongoDB on <strong>${esc(streamKey)} v${version}</strong>.`);
+        await refreshAll();
+      } catch (err) {
+        setBanner("chaosFeedback", "err", esc(err.message));
+      }
+    }
+
+    async function rollbackStream(streamKey, waitAndAttest = false) {
+      try {
+        const res = await api("/api/chaos/chaos/rollback", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ stream_key: streamKey, count: 1 })
+        });
+        if (!waitAndAttest) {
+          setBanner("chaosFeedback", "warn", `Rolled back <strong>${esc(streamKey)}</strong> v${esc(res.deleted_versions.join(", v"))} from MongoDB. Wait &gt;3s then click <em>Attest Heads Now</em>.`);
+          await refreshAll();
+          return;
+        }
+        setBanner("chaosFeedback", "warn", `Rolled back <strong>${esc(streamKey)}</strong> v${esc(res.deleted_versions.join(", v"))}. Waiting 4s past clock skew before attesting...`);
+        await refreshAll();
+        await new Promise(r => setTimeout(r, 4000));
+        await attestHeads();
+      } catch (err) {
+        setBanner("chaosFeedback", "err", esc(err.message));
+      }
+    }
+
+    async function revertTamper(streamKey, version) {
+      try {
+        await api("/api/chaos/chaos/revert", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ stream_key: streamKey, version })
+        });
+        setBanner("chaosFeedback", "ok", `Reverted MongoDB entry <strong>${esc(streamKey)} v${version}</strong> from Redis snapshot.`);
+        await refreshAll();
+      } catch (err) {
+        setBanner("chaosFeedback", "err", esc(err.message));
+      }
+    }
+
+    async function inspectCheckpoint(appId, ledgerId, streamKey, version) {
+      selectedCheckpoint = { appId, ledgerId, streamKey, version };
+      try {
+        const rec = await api(
+          `/api/checkpoint/checkpoints/${encodeURIComponent(appId)}/${encodeURIComponent(ledgerId)}/${encodeURIComponent(streamKey)}/${version}`,
+          { headers: authHeaders() }
+        );
+        document.getElementById("checkpointDetailBox").innerHTML = `
+          <div class="card valid">
+            <div class="panel-head">
+              <strong>Immutable WORM Checkpoint: ${esc(streamKey)} v${esc(version)}</strong>
+              <button class="ghost" style="padding:2px 8px;font-size:11px" onclick="clearCheckpointDetail()">Close</button>
+            </div>
+            <pre>checkpoint_hash: ${esc(rec.checkpoint_hash)}
+prev_checkpoint_hash: ${esc(rec.prev_checkpoint_hash ?? "null")}
+entry_hash: ${esc(rec.entry_hash)}
+accepted_at: ${esc(rec.accepted_at)}
+key_id: ${esc(rec.key_id)} (${esc(rec.algorithm)})
+actor: ${esc(rec.entry.actor)} | notes: ${esc(rec.entry.notes)}
+payload: ${esc(JSON.stringify(rec.entry.payload, null, 2))}</pre>
+          </div>
+        `;
+      } catch (err) {
+        document.getElementById("checkpointDetailBox").innerHTML = `<div class="banner err">${esc(err.message)}</div>`;
+      }
+    }
+
+    function clearCheckpointDetail() {
+      selectedCheckpoint = null;
+      document.getElementById("checkpointDetailBox").innerHTML = "";
+    }
+
+    function renderCheckpointer(readyzRes, metricsRes, cursorsRes, incidentsRes) {
+      const badge = document.getElementById("cpReadyBadge");
+      const errBanner = document.getElementById("cpErr");
+
+      if (readyzRes.status === "fulfilled") {
+        const r = readyzRes.value;
+        const st = r.status || "ready";
+        badge.className = `badge ${st === "degraded" ? "degraded" : "ready"}`;
+        badge.textContent = st === "degraded"
+          ? `DEGRADED (${r.halted_streams} halted, ${r.gap_timeouts} gap timeouts)`
+          : "READY";
+      } else {
+        badge.className = "badge tampered";
+        badge.textContent = "UNAVAILABLE";
+      }
+
+      const errors = [readyzRes, metricsRes, cursorsRes, incidentsRes]
+        .filter(r => r.status === "rejected")
+        .map(r => r.reason?.message || "request failed");
+      if (errors.length) {
+        errBanner.textContent = `Checkpointer API error: ${errors[0]}`;
+        errBanner.style.display = "block";
+      } else {
+        errBanner.style.display = "none";
+      }
+
+      if (metricsRes.status === "fulfilled") {
+        const m = metricsRes.value;
+        document.getElementById("cpTimestamps").textContent =
+          `Last checkpoint: ${m.last_accepted_at || "none"} | Last attestation: ${m.last_attestation_at || "none"}`;
+        const kpis = [
+          { label: "Total Streams", value: m.total_streams, cls: "" },
+          { label: "Active Streams", value: m.active_streams, cls: m.active_streams > 0 ? "alert-good" : "" },
+          { label: "Halted Streams", value: m.halted_streams, cls: m.halted_streams > 0 ? "alert-red" : "" },
+          { label: "Checkpoints Written", value: m.checkpoints_written, cls: m.checkpoints_written > 0 ? "alert-good" : "" },
+          { label: "Security Incidents", value: m.incidents_recorded, cls: m.incidents_recorded > 0 ? "alert-warn" : "" },
+          { label: "Attestations Verified", value: m.attestations_verified, cls: "" },
+          { label: "Gaps / Timeouts", value: `${m.gaps_deferred} / ${m.gap_timeouts}`, cls: m.gap_timeouts > 0 ? "alert-red" : (m.gaps_deferred > 0 ? "alert-warn" : "") },
+          { label: "Duplicates Accepted", value: m.duplicates_accepted, cls: "" }
+        ];
+        document.getElementById("cpKpis").innerHTML = kpis.map(k => `
+          <div class="kpi ${k.cls}">
+            <div class="kpi-label">${esc(k.label)}</div>
+            <div class="kpi-value">${esc(k.value)}</div>
+          </div>
+        `).join("");
+      }
+
+      if (cursorsRes.status === "fulfilled") {
+        const page = cursorsRes.value;
+        const items = page.items || [];
+        document.getElementById("cursorCountLabel").textContent = `${page.total} stream(s)`;
+        document.getElementById("cursorsList").innerHTML = items.length === 0
+          ? `<div class="card"><pre>No streams witnessed yet. Append a config version below.</pre></div>`
+          : items.map(c => {
+              const pills = [];
+              if (c.last_version >= c.start_version) {
+                for (let v = c.start_version; v <= c.last_version; v++) {
+                  const sel = selectedCheckpoint
+                    && selectedCheckpoint.streamKey === c.stream_key
+                    && selectedCheckpoint.version === v
+                    ? "selected" : "";
+                  pills.push(`<button class="ver-pill ${sel}" onclick="inspectCheckpoint('${esc(c.app_id)}','${esc(c.ledger_id)}','${esc(c.stream_key)}',${v})">v${v}</button>`);
+                }
+              }
+              return `
+                <div class="card ${c.status === "halted" ? "halted" : "active"}">
+                  <div class="panel-head">
+                    <strong>${esc(c.stream_key)} <small style="color:var(--muted);font-weight:400">(${esc(c.app_id)}/${esc(c.ledger_id)})</small></strong>
+                    <span class="badge ${c.status === "halted" ? "halted" : "active"}">${esc(c.status)}</span>
+                  </div>
+                  <pre>versions: v${esc(c.start_version)}..v${esc(c.last_version)} | updated: ${esc(c.updated_at)}
+entry_hash: ${esc(c.last_entry_hash || "(none)")}
+cp_hash:    ${esc(c.last_checkpoint_hash || "(none)")}</pre>
+                  ${c.status === "halted" ? `<div class="callout-halt"><strong>HALTED:</strong> ${esc(c.halted_reason || "unknown")} <span style="opacity:0.8">(${esc(c.halted_at || "")})</span></div>` : ""}
+                  ${pills.length ? `<div class="pill-row">${pills.join("")}</div>` : ""}
+                </div>
+              `;
+            }).join("");
+      }
+
+      if (incidentsRes.status === "fulfilled") {
+        const incidents = incidentsRes.value || [];
+        document.getElementById("incidentCountLabel").textContent = `${incidents.length} shown`;
+        document.getElementById("incidentsList").innerHTML = incidents.length === 0
+          ? `<div class="card"><pre>No security incidents recorded.</pre></div>`
+          : incidents.map(inc => `
+              <div class="card ${inc.halted ? "halted" : "warn"}">
+                <div class="panel-head">
+                  <strong class="mono" style="font-size:12px">${esc(inc.reason)}</strong>
+                  <span class="badge ${inc.halted ? "halted" : "dropped"}">${inc.halted ? "STREAM HALTED" : "DROPPED"}</span>
+                </div>
+                <pre>stream: ${esc(inc.app_id || "?")}/${esc(inc.ledger_id || "?")}/${esc(inc.stream_key || "?")} v${esc(inc.version ?? "?")}
+detected_at: ${esc(inc.detected_at)}
+key_id: ${esc(inc.key_id || "(none)")}</pre>
+                <details>
+                  <summary>Inspect raw_event</summary>
+                  <pre>${esc(JSON.stringify(inc.raw_event, null, 2))}</pre>
+                </details>
+              </div>
+            `).join("");
+      }
     }
 
     function renderConfigs(configs) {
       document.getElementById("configsList").innerHTML = configs.length === 0
         ? `<div class="card"><pre>No configs yet. Append one above.</pre></div>`
         : configs.map(c => `
-          <div class="card ${c.status}">
-            <div style="display:flex;justify-content:space-between;align-items:center">
-              <strong>${c.key} (v${c.latest_version})</strong>
-              <span class="badge ${c.status}">${c.status}</span>
+          <div class="card ${esc(c.status)}">
+            <div class="panel-head">
+              <strong>${esc(c.stream_key)} (v${esc(c.latest_version ?? "?")})</strong>
+              <span class="badge ${esc(c.status)}">${esc(c.status)}</span>
             </div>
-            <pre>actor: ${c.actor} | key_id: ${c.key_id} (${c.algorithm})</pre>
-            ${c.tamper_reasons.length ? `<pre style="color:var(--tampered)">reasons: ${c.tamper_reasons.join(", ")}</pre>` : ""}
-            <pre>${JSON.stringify(c.value, null, 2)}</pre>
+            <pre>actor: ${esc(c.actor)} | key_id: ${esc(c.key_id)} (${esc(c.algorithm)})</pre>
+            ${(c.tamper_reasons || []).length ? `<pre style="color:var(--tampered)">reasons: ${esc(c.tamper_reasons.join(", "))}</pre>` : ""}
+            <pre>${esc(JSON.stringify(c.payload, null, 2))}</pre>
+            <div class="actions">
+              <button class="ghost" onclick="safeReadStream('${esc(c.stream_key)}')">Safe Read (get_latest)</button>
+            </div>
           </div>
         `).join("");
     }
 
-    async function verifyConfigs() {
-      document.getElementById("configErr").textContent = "";
-      try {
-        const configs = await api("/api/config/configs/verify", { headers: authHeaders() });
-        renderConfigs(configs);
-      } catch (err) {
-        document.getElementById("configErr").textContent = err.message;
-      }
+    function renderChaos(ledgerKeys, events) {
+      const datalist = document.getElementById("knownStreamsList");
+      datalist.innerHTML = ledgerKeys.map(g => `<option value="${esc(g.stream_key)}"></option>`).join("");
+
+      document.getElementById("ledgerHistoryList").innerHTML = ledgerKeys.length === 0
+        ? `<div class="card"><pre>No ledger entries in MongoDB yet.</pre></div>`
+        : ledgerKeys.map(group => `
+          <div class="card">
+            <div class="panel-head">
+              <strong>${esc(group.stream_key)}</strong>
+              <div class="actions" style="margin-top:0">
+                <button class="warn" onclick="rollbackStream('${esc(group.stream_key)}', false)">Rollback Latest (DB)</button>
+                <button class="danger" onclick="rollbackStream('${esc(group.stream_key)}', true)">Rollback + Wait &amp; Attest</button>
+              </div>
+            </div>
+            ${group.entries.map(e => `
+              <div class="card ${e.has_snapshot ? "tampered" : ""}" style="margin-top:8px;margin-bottom:0">
+                <div class="panel-head">
+                  <span><strong>v${esc(e.version)}</strong> <small style="color:var(--muted)">by ${esc(e.actor)}</small></span>
+                  ${e.has_snapshot ? `<span class="badge tampered">${e.deleted_from_db ? "Rolled Back (Snapshot)" : "Tampered (Snapshot)"}</span>` : ""}
+                </div>
+                <pre>notes: ${esc(e.notes)}
+prev_hash: ${esc(e.prev_hash ?? "null")}</pre>
+                ${e.deleted_from_db ? "" : `<pre>${esc(JSON.stringify(e.payload, null, 2))}</pre>`}
+                <div class="actions">
+                  ${e.deleted_from_db ? "" : `<button class="danger" onclick="tamperValue('${esc(group.stream_key)}', ${e.version})">Tamper Value (DB)</button>`}
+                  ${e.deleted_from_db ? "" : `<button class="warn" onclick="tamperChain('${esc(group.stream_key)}', ${e.version})">Break Hash Chain (DB)</button>`}
+                  ${e.has_snapshot ? `<button class="good" onclick="revertTamper('${esc(group.stream_key)}', ${e.version})">Revert</button>` : ""}
+                </div>
+              </div>
+            `).join("")}
+          </div>
+        `).join("");
+
+      document.getElementById("eventsList").innerHTML = events.length === 0
+        ? `<div class="card"><pre>No Pub/Sub events received yet.</pre></div>`
+        : events.slice(0, 15).map(ev => {
+            if (ev.event_type === "head_attestation") {
+              return `
+                <div class="card">
+                  <div class="panel-head">
+                    <span><span class="badge attest">head_attestation</span> <strong>${esc((ev.heads || []).length)} stream(s)</strong></span>
+                    <small style="color:var(--muted)">${esc(ev.attested_at)}</small>
+                  </div>
+                  <pre>${esc(JSON.stringify(ev.heads || []))}</pre>
+                </div>
+              `;
+            }
+            return `
+              <div class="card">
+                <div class="panel-head">
+                  <span><span class="badge active">entry</span> <strong>${esc(ev.stream_key)} v${esc(ev.version)}</strong></span>
+                  <small style="color:var(--muted)">${esc(ev.actor)}</small>
+                </div>
+                <pre>notes: ${esc(ev.notes ?? "")} | hash: ${esc(ev.entry_hash)}</pre>
+              </div>
+            `;
+          }).join("");
     }
 
     async function refreshAll() {
-      document.getElementById("configErr").textContent = "";
-      const [chaosRes, configRes] = await Promise.allSettled([
+      const [readyzRes, metricsRes, cursorsRes, incidentsRes, chaosRes, configRes] = await Promise.allSettled([
+        api("/api/checkpoint/readyz"),
+        api("/api/checkpoint/metrics", { headers: authHeaders() }),
+        api("/api/checkpoint/checkpoints?limit=100", { headers: authHeaders() }),
+        api("/api/checkpoint/incidents?limit=50", { headers: authHeaders() }),
         Promise.all([api("/api/chaos/ledger"), api("/api/chaos/events")]),
         api("/api/config/configs", { headers: authHeaders() })
       ]);
 
+      renderCheckpointer(readyzRes, metricsRes, cursorsRes, incidentsRes);
+
       if (configRes.status === "fulfilled") {
         renderConfigs(configRes.value);
       } else {
-        document.getElementById("configErr").textContent = configRes.reason.message;
+        setBanner("configFeedback", "err", esc(configRes.reason?.message || "Failed to load configs"));
       }
 
       if (chaosRes.status === "fulfilled") {
         const [ledgerKeys, events] = chaosRes.value;
-        document.getElementById("ledgerHistoryList").innerHTML = ledgerKeys.length === 0
-          ? `<div class="card"><pre>No ledger entries in MongoDB yet.</pre></div>`
-          : ledgerKeys.map(group => `
-            <div class="card">
-              <strong>${group.key}</strong>
-              ${group.entries.map(e => `
-                <div class="card ${e.has_snapshot ? "tampered" : ""}" style="margin-top:8px;margin-bottom:0">
-                  <div style="display:flex;justify-content:space-between;align-items:center">
-                    <span><strong>v${e.version}</strong> <small style="color:var(--muted)">by ${e.actor}</small></span>
-                    ${e.has_snapshot ? `<span class="badge tampered">Snapshot Active</span>` : ""}
-                  </div>
-                  <pre>notes: ${e.notes}</pre>
-                  <pre>prev_hash: ${e.prev_hash ?? "null"}</pre>
-                  <pre>${JSON.stringify(e.value, null, 2)}</pre>
-                  <div class="actions">
-                    <button class="danger" onclick="tamperValue('${group.key}', ${e.version})">Tamper Value</button>
-                    <button class="warn" onclick="tamperChain('${group.key}', ${e.version})">Break Hash Chain</button>
-                    ${e.has_snapshot ? `<button class="good" onclick="revertTamper('${group.key}', ${e.version})">Revert</button>` : ""}
-                  </div>
-                </div>
-              `).join("")}
-            </div>
-          `).join("");
+        renderChaos(ledgerKeys, events);
+      }
+    }
 
-        document.getElementById("eventsList").innerHTML = events.length === 0
-          ? `<div class="card"><pre>No ConfigChanged events received yet.</pre></div>`
-          : events.slice(0, 12).map(ev => `
-            <div class="card">
-              <div style="display:flex;justify-content:space-between">
-                <strong>${ev.key} v${ev.version}</strong>
-                <small style="color:var(--muted)">${ev.actor}</small>
-              </div>
-              <pre>notes: ${ev.notes ?? ""} | hash: ${ev.entry_hash}</pre>
-            </div>
-          `).join("");
+    function toggleAutoRefresh() {
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      if (document.getElementById("autoRefresh").checked) {
+        pollTimer = setInterval(refreshAll, 2500);
       }
     }
 
     refreshAll();
+    toggleAutoRefresh();
   </script>
 </body>
 </html>

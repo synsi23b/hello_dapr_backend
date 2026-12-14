@@ -1,73 +1,63 @@
 # hello_dapr_backend
 
-Tamper-evident, append-only configuration ledger with Dapr Service Invocation, Pub/Sub, and State Management.
+Tamper-evident, append-only configuration ledger built on [`dapr-ledger`](https://pypi.org/project/dapr-ledger/) (`0.2.0`), paired with the prebuilt GHCR WORM Checkpoint Receiver (`ghcr.io/synsi23b/dapr-ledger-checkpoint:0.2.0`), local ES256 signing keys, and a live Checkpointer Witness & Chaos Dashboard.
 
-## Services
+## Architecture & Services
 
-- `config-ledger` (`:8001` direct / `/api/config/*` via Dapr): Python + FastAPI service owning typed Pydantic configuration ledgers in MongoDB, hash-chaining (`prev_hash`), `ES256` signing (`LocalSigner` or `AzureKeyVaultSigner`), and `ConfigChanged` publishing via Dapr Pub/Sub.
-- `ledger-chaos` (`:8002` direct / `/api/chaos/*` via Dapr): Python + FastAPI service subscribing to `ConfigChanged` via Dapr Pub/Sub and exposing reversible ledger-tampering endpoints backed by Dapr State Management (Redis).
-- `nginx` (`:8080`): Serves the split-pane SPA and proxies `/api/config/*` and `/api/chaos/*` through each backend's Dapr sidecar (`/v1.0/invoke/...`).
+- `init-keys` (`python -m app.init_keys`): one-shot initializer that generates the local ECDSA P-256 (`ES256`) signing keypair (`/data/keys/config-ledger.pem`), exports the public PEM (`/data/public-keys/config-ledger.pub.pem`), writes a strict `allowlist.json`, and prepares `/data/checkpoint-store` for the non-root checkpointer container (`uid 65532`).
+- `config-ledger` (`:8001` direct / `/api/config/*` via Dapr): Python + FastAPI service built on `dapr-ledger[mongo,fastapi]==0.2.0` (`MongoLedgerStorage`, `LocalSigner`, `LocalPemKeyResolver`, `LedgerRuntime`, and `dapr_ledger.reference.auth.Authenticator`). Appends signed `AppConfig` entries, drains unpublished outbox events, and periodically publishes signed `head_attestation` events to `ledger-entries`.
+- `ledger-checkpoint` (`:8003` direct / `/api/checkpoint/*` via Dapr): Prebuilt hardened distroless image `ghcr.io/synsi23b/dapr-ledger-checkpoint:0.2.0` running with `FileCheckpointStorage` (`CHECKPOINT_STORAGE_BACKEND=file`), `LocalPemKeyResolver`, strict `ALLOWLIST_PATH`, and `APP_API_TOKEN` sidecar auth.
+- `ledger-chaos` (`:8002` direct / `/api/chaos/*` via Dapr): Python + FastAPI chaos service subscribing to `ledger-entries` (`ledger_entry_appended` and `head_attestation` events) and exposing both reversible MongoDB tampering/rollback endpoints and Dapr Pub/Sub protocol attacks against the checkpointer.
+- `nginx` (`:8080`): Serves the WORM Checkpointer Witness & Chaos Dashboard SPA and proxies `/api/config/*`, `/api/chaos/*`, and `/api/checkpoint/*` through each service's Dapr sidecar (`/v1.0/invoke/...`).
 
-## Run locally
+## Run Locally
 
 ```bash
+docker compose down -v
 docker compose up --build
 ```
 
-- Split-pane UI (via Dapr Service Invocation): `http://localhost:8080`
-- `config-ledger` Swagger docs (direct HTTP): `http://localhost:8001/docs`
-- `ledger-chaos` Swagger docs (direct HTTP): `http://localhost:8002/docs`
+- **Checkpointer Witness & Chaos Dashboard**: `http://localhost:8080`
+- `config-ledger` Swagger docs: `http://localhost:8001/docs`
+- `ledger-chaos` Swagger docs: `http://localhost:8002/docs`
+- `ledger-checkpoint` Swagger docs: `http://localhost:8003/docs`
 
+## Checkpointer Witness Dashboard
 
-## Auth Modes (Local, ACA Easy Auth, AKS Entra ID)
+The top section of `http://localhost:8080` continuously polls the checkpointer (`2.5s` auto-refresh, toggleable) via Dapr service invocation:
 
-`config-ledger` extracts the ledger **Actor** and app registration **roles** on `/configs*`:
+- **Readiness & Metrics** (`/api/checkpoint/readyz`, `/api/checkpoint/metrics`): live `READY` / `DEGRADED` status pill and 8 KPI cards (total/active/halted streams, checkpoints written, security incidents, attestations verified, gaps/timeouts, duplicates accepted).
+- **Stream Cursors** (`/api/checkpoint/checkpoints`): per-stream `ACTIVE` / `HALTED` state, `last_entry_hash`, `last_checkpoint_hash`, halt reason callout, and clickable version pills (`v1..vN`) to inspect immutable WORM `CheckpointRecord` blobs.
+- **Security Incidents** (`/api/checkpoint/incidents`): live feed distinguishing non-halting `DROPPED` probes from `STREAM HALTED` integrity violations with expandable `raw_event` payloads.
 
-- **Local dev (`AUTH_MODE=local`, default)**: the split-pane UI sends a spoofed `X-MS-CLIENT-PRINCIPAL` header from its **Actor** and **Roles** fields (no token minting needed). `X-Actor` / `X-Roles` headers and HS256 Bearer tokens (`./scripts/dev-token.py --actor alice@example.com --role Config.Admin`) are also accepted.
-- **ACA Easy Auth (`AUTH_MODE=easyauth`)**: trusts `X-MS-CLIENT-PRINCIPAL` injected by Azure Container Apps ingress.
-- **AKS / direct Entra ID (`AUTH_MODE=entra`)**: verifies `Authorization: Bearer <token>` against Entra JWKS (`ENTRA_TENANT_ID`, `ENTRA_CLIENT_ID`). Set `TRUST_EASY_AUTH=true` to also accept `X-MS-CLIENT-PRINCIPAL` when running behind ACA.
+## Chaos & Attack Scenarios
 
-## Azure Setup (Existing ACA + Key Vault)
+`ledger-chaos` provides two classes of attacks directly from the dashboard or API:
 
-Assuming your Azure Container Apps environment is already running and you need to provision and connect the signing key in Azure Key Vault:
+### 1. Checkpointer Protocol Attacks (Dapr Pub/Sub &rarr; `ledger-entries`)
+- `POST /chaos/attack/bad-signature`: flips 1 byte of the ES256 signature &rarr; `DROP` + non-halting `signature_invalid` incident.
+- `POST /chaos/attack/untrusted-key`: signs with a rogue EC P-256 key &rarr; `DROP` + non-halting `unauthorized_key` incident.
+- `POST /chaos/attack/spoof-app`: claims `app_id=evil-app` &rarr; `DROP` + non-halting `unauthorized_app` incident.
+- `POST /chaos/attack/version-gap`: publishes `v(N+2)` &rarr; `RETRY` (`gaps_deferred++`), then `version_gap_timeout` + `/readyz` `degraded` after `GAP_TIMEOUT_SECONDS` (`10s`).
+- `POST /chaos/attack/fork`: uses the compromised local key to sign a conflicting payload at the latest version &rarr; `DROP` + `fork_detected` + **stream halted**.
+- `POST /chaos/attack/bad-prev-hash`: uses the compromised local key to sign `v(N+1)` with a bogus `prev_hash` &rarr; `DROP` + `prev_hash_mismatch` + **stream halted**.
 
-1. **Create an EC P-256 (`ES256`) key in Key Vault** (note: `AzureKeyVaultSigner` uses Key Vault **Keys**, not Certificates):
-   ```bash
-   az keyvault key create \
-     --vault-name <your-kv-name> \
-     --name <your-key-name> \
-     --kty EC --curve P-256
-   ```
-2. **Grant the ACA app's Managed Identity access** (RBAC-enabled Key Vault):
-   - Assign **Key Vault Crypto User** (for `sign`/`verify` + key metadata) on the Key Vault scope to the `config-ledger` Container App's system- or user-assigned Managed Identity.
-3. **Configure `config-ledger` environment variables** in ACA:
-   - `SIGNER_BACKEND=azure`
-   - `AZURE_KEY_VAULT_URL=https://<your-kv-name>.vault.azure.net/`
-   - `AZURE_KEY_VAULT_KEY_NAME=<your-key-name>`
-   - `AUTH_MODE=easyauth` (if ACA Easy Auth is enabled) or `AUTH_MODE=entra` + `ENTRA_TENANT_ID` + `ENTRA_CLIENT_ID`
-## Ledger Mechanics, Signing & Proof of Security
+### 2. Reversible MongoDB Attacks (Backed by Redis Dapr State Snapshots)
+- `POST /chaos/tamper-value` / `POST /chaos/tamper-chain`: mutates MongoDB `payload`/`notes` or `prev_hash` (caught by `config-ledger` safe reads & `Re-verify All`).
+- `POST /chaos/rollback`: deletes the latest entry from MongoDB; after `ATTESTATION_CLOCK_SKEW_SECONDS` (`3s`), triggering `POST /configs/attest` (or waiting for the 15s background attestation) causes the checkpointer to record `rollback_detected` and **halt** the stream.
+- `POST /chaos/revert`: restores mutated or rolled-back entries in MongoDB from the Redis snapshot.
 
-### Append-Only Hash Chain & Transactions
+## Auth Modes
 
-- Each **Config Key** maintains its own append-only chain of `LedgerEntry` documents in MongoDB (`v1` has `prev_hash = null`; `v(n)` sets `prev_hash` to `v(n-1).entry_hash`).
-- Appends run inside a **MongoDB replica-set (`rs0`) transaction** backed by a unique compound index `(key, version)`. Parallel writes to the same key collide and abort cleanly with `HTTP 409 Conflict` before any `ConfigChanged` event is published.
-- Every entry binds the **Actor** (extracted from the verified Bearer JWT) and required **Notes** directly into the signed payload.
+`config-ledger` and `ledger-checkpoint` share `dapr_ledger.reference.auth.Authenticator`:
 
-### Canonical Hashing & ES256 Signing
+- **Local dev default (`AUTH_MODE=insecure-headers`)**: the dashboard sends `X-MS-CLIENT-PRINCIPAL` (and `X-Actor` / `X-Roles` headers are also accepted).
+- **Local HS256 JWT (`AUTH_MODE=local`)**: verifies HS256 Bearer tokens minted with `./scripts/dev-token.py`.
+- **Azure (`AUTH_MODE=easyauth` or `AUTH_MODE=entra`)**: verifies ACA Easy Auth or Microsoft Entra RS256 Bearer tokens.
 
-1. `config-ledger` serializes `(key, version, value, notes, actor, timestamp, prev_hash)` as canonical JSON (`sort_keys=True, separators=(",", ":")`) and computes its SHA-256 digest (`entry_hash`).
-2. The 32-byte digest is signed with **ECDSA P-256 (`ES256`)** producing a 64-byte IEEE P1363 `(r || s)` signature:
-   - **Local (`SIGNER_BACKEND=local`)**: `LocalSigner` auto-generates and persists a P-256 PEM keypair at `/data/keys/signing_key.pem`.
-   - **Cloud (`SIGNER_BACKEND=azure`)**: `AzureKeyVaultSigner` delegates signing and verification to Azure Key Vault `CryptographyClient` using `DefaultAzureCredential`.
-3. Each `LedgerEntry` stores `key_id`, `algorithm`, and `signature` so verification is bound to the exact signing key.
+## Unit Tests
 
-### What Tampering Is Detected (Proof of Security)
-
-On `GET /configs/verify` and `GET /configs/{key}/verify` (triggered via **Re-verify** in the UI), `config-ledger` replays the full chain from `v1` and flags:
-
-- **Value / Notes / Actor / Timestamp mutation** → `entry_hash_mismatch` + `signature_invalid` (and `schema_violation` if Pydantic constraints are broken).
-- **Broken chain (`prev_hash` altered)** → `prev_hash_mismatch` + `entry_hash_mismatch` + `signature_invalid`.
-- **Deleted or skipped versions** → `version_gap:expected_X_got_Y` (and `prev_hash_mismatch` on the following entry).
-- **Forged signature or wrong key** → `signature_invalid` / `key_id_mismatch`.
-
-> **Trust boundary**: anyone with direct MongoDB write access can mutate documents, which `config-ledger` immediately detects; with `SIGNER_BACKEND=azure`, the signing private key never leaves Azure Key Vault, so a database attacker cannot forge valid signatures for modified entries.
+```bash
+python -m unittest discover -s config-ledger/tests -v
+python -m unittest discover -s ledger-chaos/tests -v
+```
