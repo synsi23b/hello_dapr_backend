@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>hello_dapr_backend — WORM Checkpointer &amp; Chaos Dashboard</title>
+  <title>hello_dapr_backend — Time Tracker, Mirror, Checkpointer &amp; Chaos Console</title>
   <style>
     :root {
       --bg: #0b1120;
@@ -29,7 +29,7 @@
     header {
       padding: 12px 20px;
       border-bottom: 1px solid var(--border);
-      background: rgba(19, 28, 49, 0.9);
+      background: rgba(19, 28, 49, 0.92);
       backdrop-filter: blur(8px);
       position: sticky;
       top: 0;
@@ -42,14 +42,14 @@
     }
     header h1 { margin: 0; font-size: 16px; letter-spacing: -0.01em; }
     header .sub { font-size: 12px; color: var(--muted); }
-    header .links { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+    header .links { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
     header .links a { color: var(--accent); text-decoration: none; font-size: 12px; }
     .container {
       padding: 16px;
       display: flex;
       flex-direction: column;
       gap: 16px;
-      max-width: 1600px;
+      max-width: 1680px;
       margin: 0 auto;
     }
     .panel {
@@ -68,10 +68,10 @@
       flex-wrap: wrap;
       gap: 10px;
     }
-    .panel-head h2 { margin: 0; font-size: 15px; display: flex; align-items: center; gap: 8px; }
+    .panel-head h2 { margin: 0; font-size: 15px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .kpi-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
       gap: 10px;
     }
     .kpi {
@@ -84,8 +84,7 @@
     .kpi.alert-warn { border-color: var(--warn); background: rgba(245, 158, 11, 0.08); }
     .kpi.alert-good { border-color: rgba(34, 197, 94, 0.45); }
     .kpi-label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-    .kpi-value { font-size: 22px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
-    .kpi-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+    .kpi-value { font-size: 21px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
     .witness-grid {
       display: grid;
       grid-template-columns: 1.1fr 1fr;
@@ -96,11 +95,11 @@
       grid-template-columns: 1fr 1fr;
       gap: 16px;
     }
-    @media (max-width: 1024px) {
+    @media (max-width: 1080px) {
       .witness-grid, .split { grid-template-columns: 1fr; }
     }
     .scroll-box {
-      max-height: 430px;
+      max-height: 390px;
       overflow-y: auto;
       padding-right: 4px;
     }
@@ -122,14 +121,6 @@
       padding: 6px 8px;
       font-size: 13px;
     }
-    .row-checks {
-      grid-column: 1 / -1;
-      display: flex;
-      gap: 14px;
-      align-items: center;
-      flex-wrap: wrap;
-    }
-    .row-checks label { flex-direction: row; align-items: center; gap: 6px; color: var(--text); }
     button {
       background: var(--accent);
       color: #0b1120;
@@ -169,7 +160,7 @@
     .badge.tampered, .badge.halted, .badge.degraded { background: rgba(239, 68, 68, 0.2); color: var(--tampered); }
     .badge.warn, .badge.dropped { background: rgba(245, 158, 11, 0.2); color: var(--warn); }
     .badge.unverified { background: rgba(148, 163, 184, 0.2); color: var(--muted); }
-    .badge.attest { background: rgba(167, 139, 250, 0.2); color: var(--purple); }
+    .badge.attest, .badge.ledger { background: rgba(167, 139, 250, 0.2); color: var(--purple); }
     .badge.degraded { animation: pulse 1.6s infinite; }
     @keyframes pulse {
       0%, 100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.4); }
@@ -227,13 +218,29 @@
     .group-title { font-size: 11px; font-weight: 700; text-transform: uppercase; color: var(--muted); letter-spacing: 0.04em; }
     details summary { cursor: pointer; font-size: 11px; color: var(--accent); margin-top: 6px; }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .swatch {
+      display: inline-block;
+      width: 11px;
+      height: 11px;
+      border-radius: 3px;
+      border: 1px solid rgba(255, 255, 255, 0.25);
+      vertical-align: middle;
+      margin-right: 5px;
+    }
+    .block-row {
+      grid-column: 1 / -1;
+      display: grid;
+      grid-template-columns: 1.2fr 0.7fr 0.7fr 0.7fr auto;
+      gap: 6px;
+      align-items: end;
+    }
   </style>
 </head>
 <body>
   <header>
     <div>
-      <h1>hello_dapr_backend — dapr-ledger Witness &amp; Chaos Console</h1>
-      <div class="sub">Producer (<code>dapr-ledger[mongo]</code>) &bull; Prebuilt GHCR Checkpointer (<code>dapr-ledger-checkpoint:0.2.0</code>) &bull; Local ES256 Keys</div>
+      <h1>hello_dapr_backend — Time Tracker, Mirror, Checkpointer &amp; Chaos Console</h1>
+      <div class="sub">2× <code>time-tracker</code> Replicas (<code>work_types</code> + <code>verified_days</code>) &bull; Public-Key <code>worktype-mirror</code> &bull; Bind-Mounted WORM Checkpointer (<code>./checkpoints</code>)</div>
     </div>
     <div class="links">
       <label style="flex-direction:row;align-items:center;gap:6px;color:var(--text);cursor:pointer">
@@ -241,9 +248,11 @@
         Auto-refresh (2.5s)
       </label>
       <button class="ghost" onclick="refreshAll()">Refresh Now</button>
-      <a href="http://localhost:8001/docs" target="_blank">config-ledger API</a>
-      <a href="http://localhost:8002/docs" target="_blank">ledger-chaos API</a>
-      <a href="http://localhost:8003/docs" target="_blank">checkpointer API</a>
+      <a href="http://localhost:8001/docs" target="_blank">time-tracker-1</a>
+      <a href="http://localhost:8005/docs" target="_blank">time-tracker-2</a>
+      <a href="http://localhost:8004/docs" target="_blank">worktype-mirror</a>
+      <a href="http://localhost:8002/docs" target="_blank">ledger-chaos</a>
+      <a href="http://localhost:8003/docs" target="_blank">checkpointer</a>
     </div>
   </header>
 
@@ -252,14 +261,13 @@
     <section class="panel" id="witnessSection">
       <div class="panel-head">
         <h2>
-          <span>WORM Checkpointer Witness State</span>
+          <span>WORM Checkpointer Witness State (<code>./checkpoints</code>)</span>
           <span id="cpReadyBadge" class="badge unverified">CONNECTING...</span>
         </h2>
         <div class="sub" id="cpTimestamps">Waiting for checkpointer metrics...</div>
       </div>
 
       <div id="cpErr" class="banner err" style="display:none"></div>
-
       <div class="kpi-grid" id="cpKpis"></div>
 
       <div class="witness-grid">
@@ -282,15 +290,52 @@
       </div>
     </section>
 
-    <!-- BOTTOM SPLIT PANE: PRODUCER & CHAOS -->
+    <!-- MIDDLE PANEL: 3RD BACKEND WORKTYPE-MIRROR -->
+    <section class="panel" id="mirrorSection">
+      <div class="panel-head">
+        <h2>
+          <span>worktype-mirror (3rd Backend — Public-Key Verified In-Memory Last-Seen)</span>
+          <span id="mirrorKeyBadge" class="badge unverified">LOADING KEY...</span>
+        </h2>
+        <div class="actions" style="margin-top:0">
+          <button class="ghost" onclick="resetMirror()">Reset Mirror Memory</button>
+        </div>
+      </div>
+
+      <div id="mirrorErr" class="banner err" style="display:none"></div>
+      <div class="kpi-grid" id="mirrorKpis"></div>
+
+      <div class="witness-grid">
+        <div>
+          <div class="panel-head" style="margin-bottom:8px">
+            <strong style="font-size:13px">Last-Seen Verified WorkTypes (<code>work_types</code>)</strong>
+            <span class="sub" id="mirrorCountLabel">0 worktypes</span>
+          </div>
+          <div id="mirrorWorkTypesList" class="scroll-box" style="max-height:260px"></div>
+        </div>
+        <div>
+          <div class="panel-head" style="margin-bottom:8px">
+            <strong style="font-size:13px">Rejected / Untrusted / Forked Topic Events</strong>
+            <span class="sub" id="mirrorRejectedLabel">0 rejected</span>
+          </div>
+          <div id="mirrorRejectedList" class="scroll-box" style="max-height:260px"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- BOTTOM SPLIT PANE: PRODUCER (2 REPLICAS) & CHAOS -->
     <div class="split">
-      <!-- LEFT PANE: config-ledger -->
+      <!-- LEFT PANE: time-tracker (2 Replicas) -->
       <section class="panel">
         <div class="panel-head">
-          <h2>config-ledger (Producer)</h2>
+          <h2>
+            <span>time-tracker (2 Replicas)</span>
+            <span id="rep1Badge" class="badge unverified">r1...</span>
+            <span id="rep2Badge" class="badge unverified">r2...</span>
+          </h2>
           <div class="actions" style="margin-top:0">
-            <button class="warn" onclick="verifyConfigs()">Re-verify All</button>
-            <button class="purple" onclick="attestHeads()">Attest Heads Now</button>
+            <button class="warn" onclick="verifyAllLedgers()">Re-verify All</button>
+            <button class="purple" onclick="attestAllHeads()">Attest All Heads</button>
           </div>
         </div>
 
@@ -299,65 +344,122 @@
             <input id="fActor" value="alice@example.com" oninput="saveIdentity()" />
           </label>
           <label>Roles (comma-separated)
-            <input id="fRoles" value="Config.Admin" oninput="saveIdentity()" />
+            <input id="fRoles" value="TimeTracker.Admin" oninput="saveIdentity()" />
           </label>
         </div>
 
-        <form class="grid-form" id="writeForm" onsubmit="submitConfig(event)">
-          <label>Stream Key (Config Key)
-            <input id="fKey" value="checkout" required />
+        <!-- WORK TYPE FORM -->
+        <form class="grid-form" onsubmit="submitWorkType(event)">
+          <div class="group-title" style="grid-column:1 / -1">1. Define / Update Work Type (<code>work_types</code>)</div>
+          <label>WorkType Key (<code>type</code>)
+            <input id="wtType" value="dev" required />
           </label>
-          <label>Log Level
-            <select id="fLogLevel">
-              <option>DEBUG</option>
-              <option selected>INFO</option>
-              <option>WARNING</option>
-              <option>ERROR</option>
-            </select>
+          <label>Label
+            <input id="wtLabel" value="Development" required />
           </label>
-          <label>Max Retries (0-20)
-            <input id="fRetries" type="number" min="0" max="20" value="3" required />
+          <label>Color
+            <input id="wtColor" value="#3b82f6" required />
           </label>
-          <label>Rate Limit RPS
-            <input id="fRps" type="number" step="0.1" min="0.1" max="10000" value="100" required />
+          <label>Ledger Notes
+            <input id="wtNotes" value="add dev work type" required />
           </label>
-          <label style="grid-column:1 / -1">Ledger Notes (required, signed in payload)
-            <input id="fNotes" value="initial rollout" required />
-          </label>
-          <div class="row-checks">
-            <label><input id="fEnabled" type="checkbox" checked /> Enabled</label>
-            <label><input id="fMaint" type="checkbox" /> Maintenance Mode</label>
-            <button type="submit" style="margin-left:auto">Append &amp; Sign Version</button>
+          <div style="grid-column:1 / -1;display:flex;justify-content:flex-end">
+            <button type="submit">Append &amp; Sign WorkType</button>
           </div>
         </form>
 
-        <div id="configFeedback" class="banner" style="display:none"></div>
-        <div id="configsList"></div>
+        <!-- VERIFIED DAY FORM -->
+        <form class="grid-form" onsubmit="submitVerifiedDay(event)">
+          <div class="group-title" style="grid-column:1 / -1;display:flex;justify-content:space-between;align-items:center">
+            <span>2. Track Time / Verify Day (<code>verified_days</code>)</span>
+            <button type="button" class="ghost" style="padding:2px 8px;font-size:11px" onclick="addTimeBlockRow()">+ Add Block</button>
+          </div>
+          <label>User (stream key)
+            <input id="dayUser" value="alice" required />
+          </label>
+          <label>Ledger Notes
+            <input id="dayNotes" value="verify monday hours" required />
+          </label>
+          <div id="timeBlocksContainer" style="grid-column:1 / -1;display:flex;flex-direction:column;gap:6px"></div>
+          <div style="grid-column:1 / -1;display:flex;justify-content:flex-end">
+            <button type="submit" class="good">Append &amp; Sign Verified Day</button>
+          </div>
+        </form>
+
+        <div id="producerFeedback" class="banner" style="display:none"></div>
+
+        <div>
+          <strong style="font-size:13px">Verified WorkTypes (<code>work_types</code>)</strong>
+          <div id="workTypesList" style="margin-top:8px"></div>
+        </div>
+        <div>
+          <strong style="font-size:13px">Verified Days (<code>verified_days</code>)</strong>
+          <div id="daysList" style="margin-top:8px"></div>
+        </div>
       </section>
 
       <!-- RIGHT PANE: ledger-chaos -->
       <section class="panel">
         <div class="panel-head">
-          <h2>ledger-chaos (Protocol Attacks &amp; DB Tampering)</h2>
+          <h2>ledger-chaos (Replica Race, Protocol Attacks &amp; DB Tampering)</h2>
           <button class="danger" id="btnChaosSuite" onclick="unleashChaosSuite()">Unleash Chaos Suite</button>
         </div>
 
+        <!-- REPLICA RACE COORDINATOR -->
         <div class="attack-group">
           <div class="panel-head">
-            <span class="group-title">Checkpointer Protocol Attacks (Dapr Pub/Sub &rarr; ledger-entries)</span>
+            <span class="group-title">Multi-Replica Race Coordinator (<code>time-tracker-1</code> vs <code>time-tracker-2</code>)</span>
+          </div>
+          <div class="grid-form" style="padding:8px">
+            <label>Ledger
+              <select id="raceLedger">
+                <option value="work_types" selected>work_types</option>
+                <option value="verified_days">verified_days</option>
+              </select>
+            </label>
+            <label>Stream Key
+              <input id="raceStream" value="dev" />
+            </label>
+            <label>Rounds (Collision Mode)
+              <input id="raceRounds" type="number" min="1" max="20" value="3" />
+            </label>
+            <label>Concurrency / Replica
+              <input id="raceConcurrency" type="number" min="1" max="10" value="2" />
+            </label>
+          </div>
+          <div class="actions" style="margin-top:0">
+            <button class="danger" id="btnRaceCollision" onclick="runReplicaRace('simultaneous_conflict')">Run Collision Race (Trigger 409)</button>
+            <button class="purple" id="btnRaceStorm" onclick="runReplicaRace('retry_storm')">Run Retry Storm (4 writes/worker)</button>
+          </div>
+          <div id="raceResultBox" style="display:none"></div>
+        </div>
+
+        <!-- CHECKPOINTER & MIRROR PROTOCOL ATTACKS -->
+        <div class="attack-group">
+          <div class="panel-head">
+            <span class="group-title">Checkpointer &amp; Mirror Protocol Attacks (Dapr Pub/Sub &rarr; <code>ledger-entries</code>)</span>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
             <label style="flex-direction:row;align-items:center;gap:6px">
-              Target Stream:
-              <input id="attackStreamInput" value="checkout" list="knownStreamsList" style="width:140px;padding:4px 6px;font-size:12px" />
+              Ledger:
+              <select id="attackLedgerInput">
+                <option value="work_types" selected>work_types</option>
+                <option value="verified_days">verified_days</option>
+              </select>
+            </label>
+            <label style="flex-direction:row;align-items:center;gap:6px">
+              Stream:
+              <input id="attackStreamInput" value="dev" list="knownStreamsList" style="width:130px;padding:4px 6px;font-size:12px" />
               <datalist id="knownStreamsList"></datalist>
             </label>
           </div>
           <div class="actions" style="margin-top:0">
-            <button class="warn" onclick="runAttack('bad-signature')" title="Corrupts 1 byte of signature -> DROP, non-halting">Bad Signature</button>
-            <button class="warn" onclick="runAttack('untrusted-key')" title="Signs with rogue P-256 key -> DROP, non-halting">Untrusted Key</button>
-            <button class="warn" onclick="runAttack('spoof-app')" title="Claims app_id=evil-app -> DROP, non-halting">Spoof App</button>
-            <button class="purple" onclick="runAttack('version-gap', {skip: 2})" title="Publishes v(N+2) -> RETRY & gap timeout">Version Gap (+2)</button>
-            <button class="danger" onclick="runAttack('fork')" title="Compromised key signs conflicting payload at latest version -> HALTS STREAM">Signed Fork (Halts!)</button>
-            <button class="danger" onclick="runAttack('bad-prev-hash')" title="Compromised key signs wrong prev_hash -> HALTS STREAM">Bad prev_hash (Halts!)</button>
+            <button class="warn" onclick="runAttack('bad-signature')">Bad Signature</button>
+            <button class="warn" onclick="runAttack('untrusted-key')">Untrusted Key</button>
+            <button class="warn" onclick="runAttack('spoof-app')">Spoof App</button>
+            <button class="purple" onclick="runAttack('version-gap', {skip: 2})">Version Gap (+2)</button>
+            <button class="danger" onclick="runAttack('fork')">Signed Fork (Halts!)</button>
+            <button class="danger" onclick="runAttack('bad-prev-hash')">Bad prev_hash (Halts!)</button>
           </div>
           <div id="chaosFeedback" class="banner" style="display:none"></div>
         </div>
@@ -379,7 +481,7 @@
     const actorInput = document.getElementById("fActor");
     const rolesInput = document.getElementById("fRoles");
     actorInput.value = localStorage.getItem("hello_dapr_actor") || "alice@example.com";
-    rolesInput.value = localStorage.getItem("hello_dapr_roles") || "Config.Admin";
+    rolesInput.value = localStorage.getItem("hello_dapr_roles") || "TimeTracker.Admin";
 
     let selectedCheckpoint = null;
     let pollTimer = null;
@@ -435,81 +537,214 @@
       return data;
     }
 
-    async function submitConfig(e) {
+    function addTimeBlockRow(workType = "dev", startHour = 8, endHour = 12, version = "") {
+      const container = document.getElementById("timeBlocksContainer");
+      const row = document.createElement("div");
+      row.className = "block-row";
+      row.innerHTML = `
+        <label>WorkType
+          <input class="tb-wt" value="${esc(workType)}" required />
+        </label>
+        <label>Ver (auto)
+          <input class="tb-ver" type="number" min="1" placeholder="latest" value="${esc(version)}" />
+        </label>
+        <label>Start Hr
+          <input class="tb-start" type="number" min="0" max="23" value="${esc(startHour)}" required />
+        </label>
+        <label>End Hr
+          <input class="tb-end" type="number" min="1" max="24" value="${esc(endHour)}" required />
+        </label>
+        <button type="button" class="ghost" style="padding:6px 8px" onclick="this.parentElement.remove()">&times;</button>
+      `;
+      container.appendChild(row);
+    }
+
+    // Default two blocks like the dapr-ledger README example
+    addTimeBlockRow("dev", 8, 12);
+    addTimeBlockRow("dev", 13, 17);
+
+    async function submitWorkType(e) {
       e.preventDefault();
-      setBanner("configFeedback", "", "");
-      const key = document.getElementById("fKey").value.trim();
+      setBanner("producerFeedback", "", "");
+      const wt = document.getElementById("wtType").value.trim();
       const body = {
-        notes: document.getElementById("fNotes").value.trim(),
+        notes: document.getElementById("wtNotes").value.trim(),
         value: {
-          enabled: document.getElementById("fEnabled").checked,
-          log_level: document.getElementById("fLogLevel").value,
-          max_retries: Number(document.getElementById("fRetries").value),
-          rate_limit_rps: Number(document.getElementById("fRps").value),
-          maintenance_mode: document.getElementById("fMaint").checked
+          label: document.getElementById("wtLabel").value.trim(),
+          color: document.getElementById("wtColor").value.trim()
         }
       };
       try {
-        const entry = await api(`/api/config/configs/${encodeURIComponent(key)}`, {
+        const res = await fetch(`/api/time-tracker/work-types/${encodeURIComponent(wt)}`, {
           method: "POST",
           headers: authHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify(body)
         });
-        document.getElementById("attackStreamInput").value = key;
-        setBanner("configFeedback", "ok", `Appended <strong>${esc(entry.stream_key)}</strong> v${esc(entry.version)} (hash <code>${esc(entry.entry_hash.slice(0, 12))}...</code>)`);
+        const inst = res.headers.get("x-instance-id") || "time-tracker";
+        const data = await res.json();
+        if (!res.ok) throw new Error(typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail));
+        document.getElementById("attackLedgerInput").value = "work_types";
+        document.getElementById("attackStreamInput").value = wt;
+        setBanner("producerFeedback", "ok", `<strong>${esc(inst)}</strong> appended <code>work_types/${esc(wt)}</code> v${esc(data.version)} (<code>${esc(data.entry_hash.slice(0, 12))}...</code>)`);
         await new Promise(r => setTimeout(r, 300));
         await refreshAll();
       } catch (err) {
-        setBanner("configFeedback", "err", esc(err.message));
+        setBanner("producerFeedback", "err", esc(err.message));
       }
     }
 
-    async function verifyConfigs() {
-      setBanner("configFeedback", "", "");
+    async function submitVerifiedDay(e) {
+      e.preventDefault();
+      setBanner("producerFeedback", "", "");
+      const user = document.getElementById("dayUser").value.trim();
+      const rows = Array.from(document.querySelectorAll("#timeBlocksContainer .block-row"));
+      if (rows.length === 0) {
+        setBanner("producerFeedback", "err", "Add at least one time block.");
+        return;
+      }
+      const entries = rows.map(r => {
+        const verRaw = r.querySelector(".tb-ver").value.trim();
+        const item = {
+          work_type: r.querySelector(".tb-wt").value.trim(),
+          start_hour: Number(r.querySelector(".tb-start").value),
+          end_hour: Number(r.querySelector(".tb-end").value)
+        };
+        if (verRaw) item.version = Number(verRaw);
+        return item;
+      });
       try {
-        const configs = await api("/api/config/configs/verify", { headers: authHeaders() });
-        renderConfigs(configs);
-        const tampered = configs.filter(c => c.status === "tampered").length;
+        const res = await fetch(`/api/time-tracker/days/${encodeURIComponent(user)}`, {
+          method: "POST",
+          headers: authHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({
+            notes: document.getElementById("dayNotes").value.trim(),
+            entries
+          })
+        });
+        const inst = res.headers.get("x-instance-id") || "time-tracker";
+        const data = await res.json();
+        if (!res.ok) throw new Error(typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail));
+        setBanner("producerFeedback", "ok", `<strong>${esc(inst)}</strong> appended <code>verified_days/${esc(user)}</code> v${esc(data.version)} (<code>${esc(data.entry_hash.slice(0, 12))}...</code>)`);
+        await new Promise(r => setTimeout(r, 300));
+        await refreshAll();
+      } catch (err) {
+        setBanner("producerFeedback", "err", esc(err.message));
+      }
+    }
+
+    async function verifyAllLedgers() {
+      setBanner("producerFeedback", "", "");
+      try {
+        const [wts, days] = await Promise.all([
+          api("/api/time-tracker/work-types/verify", { headers: authHeaders() }),
+          api("/api/time-tracker/days/verify", { headers: authHeaders() })
+        ]);
+        renderProducerStreams("workTypesList", wts, "work-types");
+        renderProducerStreams("daysList", days, "days");
+        const tampered = [...wts, ...days].filter(s => s.status === "tampered").length;
         setBanner(
-          "configFeedback",
+          "producerFeedback",
           tampered ? "err" : "ok",
           tampered
             ? `Verification found <strong>${tampered}</strong> tampered stream(s)!`
-            : `All ${configs.length} stream(s) passed full ES256 + JCS chain verification.`
+            : `All ${wts.length} worktype(s) and ${days.length} verified day stream(s) passed full ES256 + JCS chain verification.`
         );
       } catch (err) {
-        setBanner("configFeedback", "err", esc(err.message));
+        setBanner("producerFeedback", "err", esc(err.message));
       }
     }
 
-    async function safeReadStream(key) {
+    async function safeReadStream(routePrefix, key) {
       try {
-        const entry = await api(`/api/config/configs/${encodeURIComponent(key)}`, { headers: authHeaders() });
-        setBanner("configFeedback", "ok", `Safe read <strong>${esc(key)}</strong> verified up to v${esc(entry.version)} (<code>${esc(entry.entry_hash.slice(0, 12))}...</code>).`);
+        const entry = await api(`/api/time-tracker/${routePrefix}/${encodeURIComponent(key)}`, { headers: authHeaders() });
+        setBanner("producerFeedback", "ok", `Safe read <strong>${esc(routePrefix)}/${esc(key)}</strong> verified up to v${esc(entry.version)} (<code>${esc(entry.entry_hash.slice(0, 12))}...</code>).`);
       } catch (err) {
-        setBanner("configFeedback", "err", `Safe read <strong>${esc(key)}</strong> blocked: ${esc(err.message)}`);
+        setBanner("producerFeedback", "err", `Safe read <strong>${esc(routePrefix)}/${esc(key)}</strong> blocked: ${esc(err.message)}`);
       }
     }
 
-    async function attestHeads() {
+    async function attestAllHeads() {
       try {
-        const res = await api("/api/config/configs/attest", {
+        const res = await api("/api/time-tracker/attest", {
           method: "POST",
           headers: authHeaders()
         });
-        if (res.rollback_detected_locally) {
-          setBanner("configFeedback", "err", `Attestation published, and producer caught local rollback: ${esc(res.reasons.join(", "))}`);
+        const rollbacks = (res.results || []).filter(r => r.rollback_detected_locally);
+        if (rollbacks.length) {
+          setBanner("producerFeedback", "err", `Attestation caught local rollback: ${esc(rollbacks.map(r => `${r.ledger_id}: ${r.reasons.join(",")}`).join("; "))}`);
         } else {
-          setBanner("configFeedback", "ok", `Published ${esc(res.published)} signed Head Attestation event(s) to <code>ledger-entries</code>.`);
+          const totalPub = (res.results || []).reduce((acc, r) => acc + (r.published || 0), 0);
+          setBanner("producerFeedback", "ok", `Published ${esc(totalPub)} signed Head Attestation event(s) across work_types &amp; verified_days.`);
         }
         await new Promise(r => setTimeout(r, 300));
         await refreshAll();
       } catch (err) {
-        setBanner("configFeedback", "err", esc(err.message));
+        setBanner("producerFeedback", "err", esc(err.message));
+      }
+    }
+
+    async function resetMirror() {
+      try {
+        await api("/api/worktype-mirror/reset", { method: "POST" });
+        await refreshAll();
+      } catch (err) {
+        setBanner("mirrorErr", "err", esc(err.message));
+      }
+    }
+
+    async function runReplicaRace(mode) {
+      const btn1 = document.getElementById("btnRaceCollision");
+      const btn2 = document.getElementById("btnRaceStorm");
+      const box = document.getElementById("raceResultBox");
+      btn1.disabled = true;
+      btn2.disabled = true;
+      box.style.display = "block";
+      box.innerHTML = `<div class="banner">Running <strong>${esc(mode)}</strong> across both replicas...</div>`;
+      try {
+        const res = await api("/api/chaos/chaos/race", {
+          method: "POST",
+          headers: authHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({
+            ledger_id: document.getElementById("raceLedger").value,
+            stream_key: document.getElementById("raceStream").value.trim() || "dev",
+            mode,
+            rounds: Number(document.getElementById("raceRounds").value),
+            concurrency_per_replica: Number(document.getElementById("raceConcurrency").value),
+            total_writes_per_replica: 4
+          })
+        });
+        const s = res.summary;
+        const ok = s.versions_contiguous && s.all_replicas_valid && s.replicas_agree_on_head && s.other_errors === 0;
+        box.innerHTML = `
+          <div class="banner ${ok ? "ok" : "err"}">
+            <strong>${esc(res.mode)}</strong> on <code>${esc(res.ledger_id)}/${esc(res.stream_key)}</code>:
+            <strong>${esc(s.total_wins_201)}</strong> wins (201),
+            <strong>${esc(s.total_conflicts_409)}</strong> conflicts (409),
+            <strong>${esc(s.other_errors)}</strong> other errors |
+            Contiguous: <strong>${s.versions_contiguous}</strong> |
+            All Replicas Valid: <strong>${s.all_replicas_valid}</strong> |
+            DB Entries: <strong>${esc(s.db_entry_count)}</strong>
+          </div>
+          <pre>wins_by_instance: ${esc(JSON.stringify(s.wins_by_instance))}
+conflicts_by_instance: ${esc(JSON.stringify(s.conflicts_by_instance))}
+replica_verifications: ${esc(JSON.stringify(res.replica_verifications, null, 2))}</pre>
+          <details>
+            <summary>Show all ${res.attempts.length} coordinated attempt(s)</summary>
+            <pre>${esc(JSON.stringify(res.attempts, null, 2))}</pre>
+          </details>
+        `;
+        await new Promise(r => setTimeout(r, 400));
+        await refreshAll();
+      } catch (err) {
+        box.innerHTML = `<div class="banner err">${esc(err.message)}</div>`;
+      } finally {
+        btn1.disabled = false;
+        btn2.disabled = false;
       }
     }
 
     async function runAttack(kind, extraBody = {}) {
+      const ledgerId = document.getElementById("attackLedgerInput").value;
       const streamKey = document.getElementById("attackStreamInput").value.trim();
       if (!streamKey) {
         setBanner("chaosFeedback", "err", "Enter a target stream key first.");
@@ -519,12 +754,12 @@
         const res = await api(`/api/chaos/chaos/attack/${kind}`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ stream_key: streamKey, ...extraBody })
+          body: JSON.stringify({ ledger_id: ledgerId, stream_key: streamKey, ...extraBody })
         });
         setBanner(
           "chaosFeedback",
           "warn",
-          `<strong>${esc(res.action)}</strong> on <code>${esc(res.stream_key)}</code> v${esc(res.version)} &rarr; ${esc(res.expected_checkpointer_effect)}`
+          `<strong>${esc(res.action)}</strong> on <code>${esc(res.ledger_id)}/${esc(res.stream_key)}</code> v${esc(res.version)} &rarr; ${esc(res.expected_checkpointer_effect)}`
         );
         await new Promise(r => setTimeout(r, 350));
         await refreshAll();
@@ -535,22 +770,21 @@
 
     async function unleashChaosSuite() {
       const btn = document.getElementById("btnChaosSuite");
-      const streamKey = document.getElementById("attackStreamInput").value.trim() || "checkout";
+      const ledgerId = document.getElementById("attackLedgerInput").value;
+      const streamKey = document.getElementById("attackStreamInput").value.trim() || "dev";
       btn.disabled = true;
       try {
-        // Ensure at least 1 entry exists on the target stream before running fork
-        try {
-          await api(`/api/config/configs/${encodeURIComponent(streamKey)}`, { headers: authHeaders() });
-        } catch {
-          await api(`/api/config/configs/${encodeURIComponent(streamKey)}`, {
-            method: "POST",
-            headers: authHeaders({ "Content-Type": "application/json" }),
-            body: JSON.stringify({
-              notes: "chaos suite seed",
-              value: { enabled: true, log_level: "INFO", max_retries: 3, rate_limit_rps: 100, maintenance_mode: false }
-            })
-          });
-          await new Promise(r => setTimeout(r, 400));
+        if (ledgerId === "work_types") {
+          try {
+            await api(`/api/time-tracker/work-types/${encodeURIComponent(streamKey)}`, { headers: authHeaders() });
+          } catch {
+            await api(`/api/time-tracker/work-types/${encodeURIComponent(streamKey)}`, {
+              method: "POST",
+              headers: authHeaders({ "Content-Type": "application/json" }),
+              body: JSON.stringify({ notes: "chaos suite seed", value: { label: streamKey, color: "#3b82f6" } })
+            });
+            await new Promise(r => setTimeout(r, 400));
+          }
         }
         for (const kind of ["bad-signature", "untrusted-key", "spoof-app", "fork"]) {
           await runAttack(kind);
@@ -563,63 +797,63 @@
       }
     }
 
-    async function tamperValue(streamKey, version) {
+    async function tamperValue(ledgerId, streamKey, version) {
       try {
         await api("/api/chaos/chaos/tamper-value", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ stream_key: streamKey, version, tampered_notes: "HACKED_BY_BAD_ACTOR", tampered_maintenance_mode: true })
+          body: JSON.stringify({ ledger_id: ledgerId, stream_key: streamKey, version, tampered_notes: "HACKED_BY_BAD_ACTOR" })
         });
-        setBanner("chaosFeedback", "warn", `Mutated MongoDB payload &amp; notes on <strong>${esc(streamKey)} v${version}</strong>. Click <em>Re-verify All</em> on the left to detect.`);
+        setBanner("chaosFeedback", "warn", `Mutated MongoDB payload &amp; notes on <strong>${esc(ledgerId)}/${esc(streamKey)} v${version}</strong>. Click <em>Re-verify All</em> to detect.`);
         await refreshAll();
       } catch (err) {
         setBanner("chaosFeedback", "err", esc(err.message));
       }
     }
 
-    async function tamperChain(streamKey, version) {
+    async function tamperChain(ledgerId, streamKey, version) {
       try {
         await api("/api/chaos/chaos/tamper-chain", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ stream_key: streamKey, version })
+          body: JSON.stringify({ ledger_id: ledgerId, stream_key: streamKey, version })
         });
-        setBanner("chaosFeedback", "warn", `Corrupted <code>prev_hash</code> in MongoDB on <strong>${esc(streamKey)} v${version}</strong>.`);
+        setBanner("chaosFeedback", "warn", `Corrupted <code>prev_hash</code> in MongoDB on <strong>${esc(ledgerId)}/${esc(streamKey)} v${version}</strong>.`);
         await refreshAll();
       } catch (err) {
         setBanner("chaosFeedback", "err", esc(err.message));
       }
     }
 
-    async function rollbackStream(streamKey, waitAndAttest = false) {
+    async function rollbackStream(ledgerId, streamKey, waitAndAttest = false) {
       try {
         const res = await api("/api/chaos/chaos/rollback", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ stream_key: streamKey, count: 1 })
+          body: JSON.stringify({ ledger_id: ledgerId, stream_key: streamKey, count: 1 })
         });
         if (!waitAndAttest) {
-          setBanner("chaosFeedback", "warn", `Rolled back <strong>${esc(streamKey)}</strong> v${esc(res.deleted_versions.join(", v"))} from MongoDB. Wait &gt;3s then click <em>Attest Heads Now</em>.`);
+          setBanner("chaosFeedback", "warn", `Rolled back <strong>${esc(ledgerId)}/${esc(streamKey)}</strong> v${esc(res.deleted_versions.join(", v"))} from MongoDB. Wait &gt;3s then click <em>Attest All Heads</em>.`);
           await refreshAll();
           return;
         }
-        setBanner("chaosFeedback", "warn", `Rolled back <strong>${esc(streamKey)}</strong> v${esc(res.deleted_versions.join(", v"))}. Waiting 4s past clock skew before attesting...`);
+        setBanner("chaosFeedback", "warn", `Rolled back <strong>${esc(ledgerId)}/${esc(streamKey)}</strong> v${esc(res.deleted_versions.join(", v"))}. Waiting 4s past clock skew before attesting...`);
         await refreshAll();
         await new Promise(r => setTimeout(r, 4000));
-        await attestHeads();
+        await attestAllHeads();
       } catch (err) {
         setBanner("chaosFeedback", "err", esc(err.message));
       }
     }
 
-    async function revertTamper(streamKey, version) {
+    async function revertTamper(ledgerId, streamKey, version) {
       try {
         await api("/api/chaos/chaos/revert", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ stream_key: streamKey, version })
+          body: JSON.stringify({ ledger_id: ledgerId, stream_key: streamKey, version })
         });
-        setBanner("chaosFeedback", "ok", `Reverted MongoDB entry <strong>${esc(streamKey)} v${version}</strong> from Redis snapshot.`);
+        setBanner("chaosFeedback", "ok", `Reverted MongoDB entry <strong>${esc(ledgerId)}/${esc(streamKey)} v${version}</strong> from Redis snapshot.`);
         await refreshAll();
       } catch (err) {
         setBanner("chaosFeedback", "err", esc(err.message));
@@ -636,7 +870,7 @@
         document.getElementById("checkpointDetailBox").innerHTML = `
           <div class="card valid">
             <div class="panel-head">
-              <strong>Immutable WORM Checkpoint: ${esc(streamKey)} v${esc(version)}</strong>
+              <strong>Immutable WORM Checkpoint: ${esc(ledgerId)}/${esc(streamKey)} v${esc(version)}</strong>
               <button class="ghost" style="padding:2px 8px;font-size:11px" onclick="clearCheckpointDetail()">Close</button>
             </div>
             <pre>checkpoint_hash: ${esc(rec.checkpoint_hash)}
@@ -711,12 +945,13 @@ payload: ${esc(JSON.stringify(rec.entry.payload, null, 2))}</pre>
         const items = page.items || [];
         document.getElementById("cursorCountLabel").textContent = `${page.total} stream(s)`;
         document.getElementById("cursorsList").innerHTML = items.length === 0
-          ? `<div class="card"><pre>No streams witnessed yet. Append a config version below.</pre></div>`
+          ? `<div class="card"><pre>No streams witnessed yet. Append a WorkType or VerifiedDay below.</pre></div>`
           : items.map(c => {
               const pills = [];
               if (c.last_version >= c.start_version) {
                 for (let v = c.start_version; v <= c.last_version; v++) {
                   const sel = selectedCheckpoint
+                    && selectedCheckpoint.ledgerId === c.ledger_id
                     && selectedCheckpoint.streamKey === c.stream_key
                     && selectedCheckpoint.version === v
                     ? "selected" : "";
@@ -726,7 +961,7 @@ payload: ${esc(JSON.stringify(rec.entry.payload, null, 2))}</pre>
               return `
                 <div class="card ${c.status === "halted" ? "halted" : "active"}">
                   <div class="panel-head">
-                    <strong>${esc(c.stream_key)} <small style="color:var(--muted);font-weight:400">(${esc(c.app_id)}/${esc(c.ledger_id)})</small></strong>
+                    <span><span class="badge ledger">${esc(c.ledger_id)}</span> <strong>${esc(c.stream_key)}</strong></span>
                     <span class="badge ${c.status === "halted" ? "halted" : "active"}">${esc(c.status)}</span>
                   </div>
                   <pre>versions: v${esc(c.start_version)}..v${esc(c.last_version)} | updated: ${esc(c.updated_at)}
@@ -762,38 +997,108 @@ key_id: ${esc(inc.key_id || "(none)")}</pre>
       }
     }
 
-    function renderConfigs(configs) {
-      document.getElementById("configsList").innerHTML = configs.length === 0
-        ? `<div class="card"><pre>No configs yet. Append one above.</pre></div>`
-        : configs.map(c => `
-          <div class="card ${esc(c.status)}">
-            <div class="panel-head">
-              <strong>${esc(c.stream_key)} (v${esc(c.latest_version ?? "?")})</strong>
-              <span class="badge ${esc(c.status)}">${esc(c.status)}</span>
+    function renderMirror(wtRes, rejRes) {
+      const badge = document.getElementById("mirrorKeyBadge");
+      const errEl = document.getElementById("mirrorErr");
+      if (wtRes.status !== "fulfilled") {
+        badge.className = "badge tampered";
+        badge.textContent = "UNAVAILABLE";
+        errEl.textContent = `Mirror API error: ${wtRes.reason?.message || "failed"}`;
+        errEl.style.display = "block";
+        return;
+      }
+      errEl.style.display = "none";
+      const data = wtRes.value;
+      const kids = data.trusted_key_ids || [];
+      badge.className = kids.length ? "badge valid" : "badge warn";
+      badge.textContent = kids.length ? `PUBKEY: ${kids[0].slice(0, 22)}...` : "NO PUBLIC KEY";
+
+      const st = data.stats || {};
+      const kpis = [
+        { label: "Last-Seen Keys", value: data.count ?? 0, cls: (data.count ?? 0) > 0 ? "alert-good" : "" },
+        { label: "Verified Accepted", value: st.accepted ?? 0, cls: "" },
+        { label: "Rejected / Forged", value: st.rejected ?? 0, cls: (st.rejected ?? 0) > 0 ? "alert-warn" : "" },
+        { label: "Forks Blocked", value: st.forks_detected ?? 0, cls: (st.forks_detected ?? 0) > 0 ? "alert-red" : "" },
+        { label: "Duplicates / Stale", value: `${st.duplicates ?? 0} / ${st.stale ?? 0}`, cls: "" },
+        { label: "Ignored (Days/Attest)", value: st.ignored_other_events ?? 0, cls: "" }
+      ];
+      document.getElementById("mirrorKpis").innerHTML = kpis.map(k => `
+        <div class="kpi ${k.cls}">
+          <div class="kpi-label">${esc(k.label)}</div>
+          <div class="kpi-value">${esc(k.value)}</div>
+        </div>
+      `).join("");
+
+      const items = data.items || [];
+      document.getElementById("mirrorCountLabel").textContent = `${items.length} stream-key(s) in RAM`;
+      document.getElementById("mirrorWorkTypesList").innerHTML = items.length === 0
+        ? `<div class="card"><pre>No verified work_types events heard on topic yet.</pre></div>`
+        : items.map(item => `
+            <div class="card valid">
+              <div class="panel-head">
+                <span>
+                  <span class="swatch" style="background:${esc(item.payload?.color || "#3b82f6")}"></span>
+                  <strong>${esc(item.stream_key)}</strong> (v${esc(item.version)}) &mdash; ${esc(item.payload?.label || "")}
+                </span>
+                <span class="badge valid">ES256 VERIFIED</span>
+              </div>
+              <pre>actor: ${esc(item.actor)} | key_id: ${esc(item.key_id)}
+entry_hash: ${esc(item.entry_hash)}
+notes: ${esc(item.notes)}</pre>
             </div>
-            <pre>actor: ${esc(c.actor)} | key_id: ${esc(c.key_id)} (${esc(c.algorithm)})</pre>
-            ${(c.tamper_reasons || []).length ? `<pre style="color:var(--tampered)">reasons: ${esc(c.tamper_reasons.join(", "))}</pre>` : ""}
-            <pre>${esc(JSON.stringify(c.payload, null, 2))}</pre>
+          `).join("");
+
+      if (rejRes.status === "fulfilled") {
+        const rej = rejRes.value || [];
+        document.getElementById("mirrorRejectedLabel").textContent = `${rej.length} rejected`;
+        document.getElementById("mirrorRejectedList").innerHTML = rej.length === 0
+          ? `<div class="card"><pre>No rejected events.</pre></div>`
+          : rej.map(r => `
+              <div class="card warn">
+                <div class="panel-head">
+                  <strong class="mono" style="font-size:12px">${esc((r.reasons || []).join(", "))}</strong>
+                  <span class="badge dropped">DROPPED</span>
+                </div>
+                <pre>app_id: ${esc(r.app_id || "?")} | stream: ${esc(r.stream_key || "?")} v${esc(r.version ?? "?")}
+key_id: ${esc(r.key_id || "(none)")} | at: ${esc(r.received_at)}</pre>
+              </div>
+            `).join("");
+      }
+    }
+
+    function renderProducerStreams(containerId, streams, routePrefix) {
+      document.getElementById(containerId).innerHTML = streams.length === 0
+        ? `<div class="card"><pre>No entries yet.</pre></div>`
+        : streams.map(s => `
+          <div class="card ${esc(s.status)}">
+            <div class="panel-head">
+              <strong>${esc(s.stream_key)} (v${esc(s.latest_version ?? "?")})</strong>
+              <span class="badge ${esc(s.status)}">${esc(s.status)}</span>
+            </div>
+            <pre>actor: ${esc(s.actor)} | key_id: ${esc(s.key_id)} (${esc(s.algorithm)})</pre>
+            ${(s.tamper_reasons || []).length ? `<pre style="color:var(--tampered)">reasons: ${esc(s.tamper_reasons.join(", "))}</pre>` : ""}
+            <pre>${esc(JSON.stringify(s.payload, null, 2))}</pre>
             <div class="actions">
-              <button class="ghost" onclick="safeReadStream('${esc(c.stream_key)}')">Safe Read (get_latest)</button>
+              <button class="ghost" onclick="safeReadStream('${esc(routePrefix)}','${esc(s.stream_key)}')">Safe Read (get_latest)</button>
             </div>
           </div>
         `).join("");
     }
 
-    function renderChaos(ledgerKeys, events) {
+    function renderChaos(ledgerGroups, events) {
       const datalist = document.getElementById("knownStreamsList");
-      datalist.innerHTML = ledgerKeys.map(g => `<option value="${esc(g.stream_key)}"></option>`).join("");
+      const uniqueKeys = Array.from(new Set(ledgerGroups.map(g => g.stream_key)));
+      datalist.innerHTML = uniqueKeys.map(k => `<option value="${esc(k)}"></option>`).join("");
 
-      document.getElementById("ledgerHistoryList").innerHTML = ledgerKeys.length === 0
+      document.getElementById("ledgerHistoryList").innerHTML = ledgerGroups.length === 0
         ? `<div class="card"><pre>No ledger entries in MongoDB yet.</pre></div>`
-        : ledgerKeys.map(group => `
+        : ledgerGroups.map(group => `
           <div class="card">
             <div class="panel-head">
-              <strong>${esc(group.stream_key)}</strong>
+              <span><span class="badge ledger">${esc(group.ledger_id)}</span> <strong>${esc(group.stream_key)}</strong></span>
               <div class="actions" style="margin-top:0">
-                <button class="warn" onclick="rollbackStream('${esc(group.stream_key)}', false)">Rollback Latest (DB)</button>
-                <button class="danger" onclick="rollbackStream('${esc(group.stream_key)}', true)">Rollback + Wait &amp; Attest</button>
+                <button class="warn" onclick="rollbackStream('${esc(group.ledger_id)}','${esc(group.stream_key)}', false)">Rollback Latest (DB)</button>
+                <button class="danger" onclick="rollbackStream('${esc(group.ledger_id)}','${esc(group.stream_key)}', true)">Rollback + Wait &amp; Attest</button>
               </div>
             </div>
             ${group.entries.map(e => `
@@ -806,9 +1111,9 @@ key_id: ${esc(inc.key_id || "(none)")}</pre>
 prev_hash: ${esc(e.prev_hash ?? "null")}</pre>
                 ${e.deleted_from_db ? "" : `<pre>${esc(JSON.stringify(e.payload, null, 2))}</pre>`}
                 <div class="actions">
-                  ${e.deleted_from_db ? "" : `<button class="danger" onclick="tamperValue('${esc(group.stream_key)}', ${e.version})">Tamper Value (DB)</button>`}
-                  ${e.deleted_from_db ? "" : `<button class="warn" onclick="tamperChain('${esc(group.stream_key)}', ${e.version})">Break Hash Chain (DB)</button>`}
-                  ${e.has_snapshot ? `<button class="good" onclick="revertTamper('${esc(group.stream_key)}', ${e.version})">Revert</button>` : ""}
+                  ${e.deleted_from_db ? "" : `<button class="danger" onclick="tamperValue('${esc(group.ledger_id)}','${esc(group.stream_key)}', ${e.version})">Tamper Value (DB)</button>`}
+                  ${e.deleted_from_db ? "" : `<button class="warn" onclick="tamperChain('${esc(group.ledger_id)}','${esc(group.stream_key)}', ${e.version})">Break Hash Chain (DB)</button>`}
+                  ${e.has_snapshot ? `<button class="good" onclick="revertTamper('${esc(group.ledger_id)}','${esc(group.stream_key)}', ${e.version})">Revert</button>` : ""}
                 </div>
               </div>
             `).join("")}
@@ -822,7 +1127,7 @@ prev_hash: ${esc(e.prev_hash ?? "null")}</pre>
               return `
                 <div class="card">
                   <div class="panel-head">
-                    <span><span class="badge attest">head_attestation</span> <strong>${esc((ev.heads || []).length)} stream(s)</strong></span>
+                    <span><span class="badge attest">head_attestation</span> <span class="badge ledger">${esc(ev.ledger_id || "?")}</span> <strong>${esc((ev.heads || []).length)} stream(s)</strong></span>
                     <small style="color:var(--muted)">${esc(ev.attested_at)}</small>
                   </div>
                   <pre>${esc(JSON.stringify(ev.heads || []))}</pre>
@@ -832,7 +1137,7 @@ prev_hash: ${esc(e.prev_hash ?? "null")}</pre>
             return `
               <div class="card">
                 <div class="panel-head">
-                  <span><span class="badge active">entry</span> <strong>${esc(ev.stream_key)} v${esc(ev.version)}</strong></span>
+                  <span><span class="badge active">entry</span> <span class="badge ledger">${esc(ev.ledger_id || "?")}</span> <strong>${esc(ev.stream_key)} v${esc(ev.version)}</strong></span>
                   <small style="color:var(--muted)">${esc(ev.actor)}</small>
                 </div>
                 <pre>notes: ${esc(ev.notes ?? "")} | hash: ${esc(ev.entry_hash)}</pre>
@@ -842,26 +1147,50 @@ prev_hash: ${esc(e.prev_hash ?? "null")}</pre>
     }
 
     async function refreshAll() {
-      const [readyzRes, metricsRes, cursorsRes, incidentsRes, chaosRes, configRes] = await Promise.allSettled([
+      const [
+        readyzRes, metricsRes, cursorsRes, incidentsRes,
+        mirrorWtRes, mirrorRejRes,
+        rep1Res, rep2Res,
+        wtListRes, daysListRes,
+        chaosRes
+      ] = await Promise.allSettled([
         api("/api/checkpoint/readyz"),
         api("/api/checkpoint/metrics", { headers: authHeaders() }),
         api("/api/checkpoint/checkpoints?limit=100", { headers: authHeaders() }),
         api("/api/checkpoint/incidents?limit=50", { headers: authHeaders() }),
-        Promise.all([api("/api/chaos/ledger"), api("/api/chaos/events")]),
-        api("/api/config/configs", { headers: authHeaders() })
+        api("/api/worktype-mirror/work-types"),
+        api("/api/worktype-mirror/rejected"),
+        api("/api/time-tracker-1/health"),
+        api("/api/time-tracker-2/health"),
+        api("/api/time-tracker/work-types", { headers: authHeaders() }),
+        api("/api/time-tracker/days", { headers: authHeaders() }),
+        Promise.all([api("/api/chaos/ledger"), api("/api/chaos/events")])
       ]);
 
       renderCheckpointer(readyzRes, metricsRes, cursorsRes, incidentsRes);
+      renderMirror(mirrorWtRes, mirrorRejRes);
 
-      if (configRes.status === "fulfilled") {
-        renderConfigs(configRes.value);
-      } else {
-        setBanner("configFeedback", "err", esc(configRes.reason?.message || "Failed to load configs"));
+      const r1 = document.getElementById("rep1Badge");
+      const r2 = document.getElementById("rep2Badge");
+      r1.className = `badge ${rep1Res.status === "fulfilled" ? "ready" : "tampered"}`;
+      r1.textContent = rep1Res.status === "fulfilled" ? `${rep1Res.value.instance_id}: OK` : "r1: DOWN";
+      r2.className = `badge ${rep2Res.status === "fulfilled" ? "ready" : "tampered"}`;
+      r2.textContent = rep2Res.status === "fulfilled" ? `${rep2Res.value.instance_id}: OK` : "r2: DOWN";
+
+      if (wtListRes.status === "fulfilled") {
+        renderProducerStreams("workTypesList", wtListRes.value, "work-types");
+      }
+      if (daysListRes.status === "fulfilled") {
+        renderProducerStreams("daysList", daysListRes.value, "days");
+      }
+      if (wtListRes.status === "rejected" || daysListRes.status === "rejected") {
+        const reason = wtListRes.reason?.message || daysListRes.reason?.message || "Failed to load time-tracker streams";
+        setBanner("producerFeedback", "err", esc(reason));
       }
 
       if (chaosRes.status === "fulfilled") {
-        const [ledgerKeys, events] = chaosRes.value;
-        renderChaos(ledgerKeys, events);
+        const [ledgerGroups, events] = chaosRes.value;
+        renderChaos(ledgerGroups, events);
       }
     }
 

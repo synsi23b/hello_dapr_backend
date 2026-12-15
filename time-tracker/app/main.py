@@ -1,0 +1,464 @@
+from __future__ import annotations
+
+import contextlib
+import inspect
+import logging
+import os
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+import dapr_ledger
+from dapr_ledger import (
+    ConcurrentWriteError,
+    Ledger,
+    LedgerRollbackError,
+    LedgerRuntime,
+    LedgerTamperedError,
+    LocalPemKeyResolver,
+    LocalSigner,
+)
+from dapr_ledger.models import LedgerEntry, StreamSummary, VerifiedLedgerEntry
+from dapr_ledger.mongo import MongoLedgerStorage
+from dapr_ledger.publisher import EventPublisher
+from dapr_ledger.reference.auth import AuthenticatedActor, Authenticator, get_current_actor
+from dapr_ledger.signing import KeyResolver, Signer
+from dapr_ledger.storage import LedgerStorage
+from fastapi import Depends, FastAPI, HTTPException, Request, status
+
+from app.models import (
+    AttestResponse,
+    MultiAttestResponse,
+    VerifiedDay,
+    WorkType,
+    WriteVerifiedDayRequest,
+    WriteWorkTypeRequest,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def _optional_float(env_name: str, default: float) -> float | None:
+    raw = os.getenv(env_name, "").strip()
+    if not raw:
+        return default
+    if raw.lower() in ("none", "off", "disabled"):
+        return None
+    return float(raw)
+
+
+def _tamper_detail(exc: LedgerTamperedError, *, instance_id: str) -> dict[str, Any]:
+    return {
+        "message": str(exc),
+        "reasons": exc.reasons,
+        "rollback": isinstance(exc, LedgerRollbackError),
+        "instance_id": instance_id,
+    }
+
+
+def create_app(
+    *,
+    storage: LedgerStorage | None = None,
+    signer: Signer | None = None,
+    key_resolver: KeyResolver | None = None,
+    publisher: EventPublisher | None = None,
+    authenticator: Authenticator | None = None,
+    app_id: str | None = None,
+    instance_id: str | None = None,
+    work_types_ledger_id: str = "work_types",
+    verified_days_ledger_id: str = "verified_days",
+    background_worker: bool = True,
+) -> FastAPI:
+    """Create the time-tracker FastAPI application backed by dapr-ledger."""
+
+    resolved_instance_id = instance_id or os.getenv("INSTANCE_ID", "time-tracker-1")
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        resolved_app_id = app_id or os.getenv("APP_ID", "time-tracker")
+        mongo_client: Any = None
+        resolved_storage = storage
+        if resolved_storage is None:
+            from pymongo import AsyncMongoClient
+
+            mongo_uri = os.getenv("MONGO_URI", "mongodb://mongodb:27017/")
+            mongo_db = os.getenv("MONGO_DB", "hello_dapr")
+            mongo_client = AsyncMongoClient(mongo_uri)
+            resolved_storage = MongoLedgerStorage(mongo_client[mongo_db])
+
+        resolved_signer = signer
+        if resolved_signer is None:
+            key_path = Path(os.getenv("LOCAL_SIGNING_KEY_PATH", "/data/keys/time-tracker.pem"))
+            pub_path = Path(
+                os.getenv("LOCAL_PUBLIC_KEY_PATH", "/data/public-keys/time-tracker.pub.pem")
+            )
+            resolved_signer = LocalSigner(key_path, public_key_export_path=pub_path)
+
+        resolved_key_resolver = key_resolver
+        if resolved_key_resolver is None:
+            pub_path = Path(
+                os.getenv("LOCAL_PUBLIC_KEY_PATH", "/data/public-keys/time-tracker.pub.pem")
+            )
+            key_dir = pub_path.parent if pub_path.is_file() or not pub_path.exists() else pub_path
+            resolved_key_resolver = LocalPemKeyResolver(
+                key_path=key_dir,
+                reload_interval_seconds=2.0,
+            )
+
+        dapr_url = os.getenv("DAPR_HTTP_URL", "http://localhost:3500")
+        pubsub_name = os.getenv("DAPR_PUBSUB_NAME", "pubsub")
+        ledger_topic = os.getenv("LEDGER_TOPIC", "ledger-entries")
+        outbox_interval = _optional_float("OUTBOX_RETRY_INTERVAL_SECONDS", 5.0)
+        attest_interval = _optional_float("ATTEST_INTERVAL_SECONDS", 15.0)
+
+        runtime = LedgerRuntime()
+        runtime.configure(
+            app_id=resolved_app_id,
+            storage=resolved_storage,
+            signer=resolved_signer,
+            key_resolver=resolved_key_resolver,
+            publisher=publisher,
+            pubsub=pubsub_name,
+            topic=ledger_topic,
+            dapr_http_url=dapr_url,
+            background_worker=background_worker,
+            outbox_interval=outbox_interval,
+            attest_interval=attest_interval,
+            run_on_start=background_worker,
+        )
+        work_types = runtime.get_ledger(work_types_ledger_id, schema=WorkType, stream_key="type")
+        verified_days = runtime.get_ledger(
+            verified_days_ledger_id, schema=VerifiedDay, stream_key="user"
+        )
+        for ledger in (work_types, verified_days):
+            await ledger.ensure_indexes()
+            with contextlib.suppress(Exception):
+                await ledger.verify_all()
+
+        app.state.runtime = runtime
+        app.state.work_types = work_types
+        app.state.verified_days = verified_days
+        app.state.signer = resolved_signer
+        app.state.authenticator = authenticator or Authenticator.from_env()
+        app.state.mongo_client = mongo_client
+        app.state.instance_id = resolved_instance_id
+        try:
+            yield
+        finally:
+            await runtime.close()
+            if mongo_client is not None:
+                res = mongo_client.close()
+                if inspect.isawaitable(res):
+                    await res
+
+    app = FastAPI(
+        title="time-tracker",
+        description="Append-only, hash-chained, cryptographically signed work-type & time-tracking ledgers powered by dapr-ledger.",
+        version=dapr_ledger.__version__,
+        lifespan=lifespan,
+    )
+
+    @app.middleware("http")
+    async def attach_instance_header(request: Request, call_next):
+        response = await call_next(request)
+        response.headers["X-Instance-Id"] = getattr(
+            request.app.state, "instance_id", resolved_instance_id
+        )
+        return response
+
+    def _work_types(request: Request) -> Ledger[WorkType]:
+        return request.app.state.work_types
+
+    def _verified_days(request: Request) -> Ledger[VerifiedDay]:
+        return request.app.state.verified_days
+
+    def _instance_id(request: Request) -> str:
+        return getattr(request.app.state, "instance_id", resolved_instance_id)
+
+    async def _safe_latest(ledger: Ledger[Any], key: str, label: str, inst_id: str) -> Any:
+        try:
+            latest = await ledger.get_latest(key)
+        except LedgerTamperedError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=_tamper_detail(exc, instance_id=inst_id),
+            ) from exc
+        if latest is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"{label} {key!r} not found",
+            )
+        return latest
+
+    async def _safe_history(ledger: Ledger[Any], key: str, label: str, inst_id: str) -> list[Any]:
+        try:
+            history = await ledger.get_history(key)
+        except LedgerTamperedError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=_tamper_detail(exc, instance_id=inst_id),
+            ) from exc
+        if not history:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"{label} {key!r} not found",
+            )
+        return history
+
+    async def _verify_one(ledger: Ledger[Any], key: str, label: str) -> list[VerifiedLedgerEntry[Any]]:
+        verified = await ledger.verify_stream(key)
+        if not verified:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"{label} {key!r} not found",
+            )
+        return verified
+
+    async def _attest_ledger(ledger: Ledger[Any]) -> AttestResponse:
+        try:
+            published = await ledger.publish_head_attestation()
+            return AttestResponse(ledger_id=ledger.ledger_id, published=published)
+        except LedgerRollbackError as exc:
+            return AttestResponse(
+                ledger_id=ledger.ledger_id,
+                published=1,
+                rollback_detected_locally=True,
+                reasons=exc.reasons,
+            )
+
+    async def _append_entry(
+        ledger: Ledger[Any],
+        payload: Any,
+        *,
+        actor: str,
+        notes: str,
+        inst_id: str,
+    ) -> LedgerEntry[Any]:
+        try:
+            return await ledger.append(payload, actor=actor, notes=notes)
+        except ConcurrentWriteError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "message": str(exc),
+                    "conflict": True,
+                    "instance_id": inst_id,
+                },
+            ) from exc
+        except LedgerTamperedError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=_tamper_detail(exc, instance_id=inst_id),
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=str(exc),
+            ) from exc
+
+    @app.get("/health")
+    async def health(request: Request):
+        runtime: LedgerRuntime = request.app.state.runtime
+        wt: Ledger[WorkType] = _work_types(request)
+        vd: Ledger[VerifiedDay] = _verified_days(request)
+        worker = runtime.background_worker
+        worker_stats = (
+            {
+                "running": worker.is_running,
+                "outbox_ticks": worker.stats.outbox_ticks,
+                "retried_published": worker.stats.retried_published,
+                "attest_ticks": worker.stats.attest_ticks,
+                "attestations_published": worker.stats.attestations_published,
+                "errors": worker.stats.errors,
+            }
+            if worker is not None
+            else None
+        )
+        return {
+            "status": "ok",
+            "service": "time-tracker",
+            "instance_id": _instance_id(request),
+            "app_id": wt.app_id,
+            "ledgers": [wt.ledger_id, vd.ledger_id],
+            "key_id": request.app.state.signer.key_id,
+            "algorithm": request.app.state.signer.algorithm,
+            "dapr_ledger_version": dapr_ledger.__version__,
+            "worker": worker_stats,
+        }
+
+    @app.post("/attest", response_model=MultiAttestResponse)
+    async def attest_all(
+        request: Request,
+        _actor: AuthenticatedActor = Depends(get_current_actor),
+    ):
+        wt_res = await _attest_ledger(_work_types(request))
+        vd_res = await _attest_ledger(_verified_days(request))
+        return MultiAttestResponse(results=[wt_res, vd_res])
+
+    # ── Work Types (work_types ledger) ─────────────────────────────────────────
+
+    @app.get("/work-types", response_model=list[StreamSummary[WorkType]])
+    async def list_work_types(
+        request: Request,
+        _actor: AuthenticatedActor = Depends(get_current_actor),
+    ):
+        return await _work_types(request).list_streams()
+
+    @app.get("/work-types/verify", response_model=list[StreamSummary[WorkType]])
+    async def verify_all_work_types(
+        request: Request,
+        _actor: AuthenticatedActor = Depends(get_current_actor),
+    ):
+        return await _work_types(request).verify_all()
+
+    @app.post("/work-types/attest", response_model=AttestResponse)
+    async def attest_work_types(
+        request: Request,
+        _actor: AuthenticatedActor = Depends(get_current_actor),
+    ):
+        return await _attest_ledger(_work_types(request))
+
+    @app.get("/work-types/{work_type}", response_model=LedgerEntry[WorkType])
+    async def get_latest_work_type(
+        work_type: str,
+        request: Request,
+        _actor: AuthenticatedActor = Depends(get_current_actor),
+    ):
+        return await _safe_latest(
+            _work_types(request), work_type, "WorkType", _instance_id(request)
+        )
+
+    @app.get("/work-types/{work_type}/history", response_model=list[LedgerEntry[WorkType]])
+    async def get_work_type_history(
+        work_type: str,
+        request: Request,
+        _actor: AuthenticatedActor = Depends(get_current_actor),
+    ):
+        return await _safe_history(
+            _work_types(request), work_type, "WorkType", _instance_id(request)
+        )
+
+    @app.get("/work-types/{work_type}/verify", response_model=list[VerifiedLedgerEntry[WorkType]])
+    async def verify_work_type(
+        work_type: str,
+        request: Request,
+        _actor: AuthenticatedActor = Depends(get_current_actor),
+    ):
+        return await _verify_one(_work_types(request), work_type, "WorkType")
+
+    @app.post(
+        "/work-types/{work_type}",
+        response_model=LedgerEntry[WorkType],
+        status_code=status.HTTP_201_CREATED,
+    )
+    async def append_work_type(
+        work_type: str,
+        body: WriteWorkTypeRequest,
+        request: Request,
+        auth: AuthenticatedActor = Depends(get_current_actor),
+    ):
+        payload = WorkType(type=work_type, **body.value.model_dump())
+        return await _append_entry(
+            _work_types(request),
+            payload,
+            actor=auth.actor,
+            notes=body.notes,
+            inst_id=_instance_id(request),
+        )
+
+    # ── Verified Days (verified_days ledger) ───────────────────────────────────
+
+    @app.get("/days", response_model=list[StreamSummary[VerifiedDay]])
+    async def list_days(
+        request: Request,
+        _actor: AuthenticatedActor = Depends(get_current_actor),
+    ):
+        return await _verified_days(request).list_streams()
+
+    @app.get("/days/verify", response_model=list[StreamSummary[VerifiedDay]])
+    async def verify_all_days(
+        request: Request,
+        _actor: AuthenticatedActor = Depends(get_current_actor),
+    ):
+        return await _verified_days(request).verify_all()
+
+    @app.post("/days/attest", response_model=AttestResponse)
+    async def attest_days(
+        request: Request,
+        _actor: AuthenticatedActor = Depends(get_current_actor),
+    ):
+        return await _attest_ledger(_verified_days(request))
+
+    @app.get("/days/{user}", response_model=LedgerEntry[VerifiedDay])
+    async def get_latest_day(
+        user: str,
+        request: Request,
+        _actor: AuthenticatedActor = Depends(get_current_actor),
+    ):
+        return await _safe_latest(
+            _verified_days(request), user, "VerifiedDay for user", _instance_id(request)
+        )
+
+    @app.get("/days/{user}/history", response_model=list[LedgerEntry[VerifiedDay]])
+    async def get_day_history(
+        user: str,
+        request: Request,
+        _actor: AuthenticatedActor = Depends(get_current_actor),
+    ):
+        return await _safe_history(
+            _verified_days(request), user, "VerifiedDay for user", _instance_id(request)
+        )
+
+    @app.get("/days/{user}/verify", response_model=list[VerifiedLedgerEntry[VerifiedDay]])
+    async def verify_day(
+        user: str,
+        request: Request,
+        _actor: AuthenticatedActor = Depends(get_current_actor),
+    ):
+        return await _verify_one(_verified_days(request), user, "VerifiedDay for user")
+
+    @app.post(
+        "/days/{user}",
+        response_model=LedgerEntry[VerifiedDay],
+        status_code=status.HTTP_201_CREATED,
+    )
+    async def append_day(
+        user: str,
+        body: WriteVerifiedDayRequest,
+        request: Request,
+        auth: AuthenticatedActor = Depends(get_current_actor),
+    ):
+        inst_id = _instance_id(request)
+        wt_ledger = _work_types(request)
+        resolved_entries: list[tuple[str, int, int, int]] = []
+        cached_wt: dict[str, LedgerEntry[WorkType]] = {}
+
+        for item in body.entries:
+            latest_wt = cached_wt.get(item.work_type)
+            if latest_wt is None:
+                latest_wt = await _safe_latest(wt_ledger, item.work_type, "WorkType", inst_id)
+                cached_wt[item.work_type] = latest_wt
+            resolved_ver = item.version if item.version is not None else latest_wt.version
+            if resolved_ver > latest_wt.version:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=(
+                        f"WorkType {item.work_type!r} version {resolved_ver} exceeds latest "
+                        f"verified version {latest_wt.version}"
+                    ),
+                )
+            resolved_entries.append((item.work_type, resolved_ver, item.start_hour, item.end_hour))
+
+        payload = VerifiedDay(user=user, entries=resolved_entries)
+        return await _append_entry(
+            _verified_days(request),
+            payload,
+            actor=auth.actor,
+            notes=body.notes,
+            inst_id=inst_id,
+        )
+
+    return app
+
+
+app = create_app()

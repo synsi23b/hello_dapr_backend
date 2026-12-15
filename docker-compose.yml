@@ -22,24 +22,24 @@ services:
       retries: 10
 
   init-keys:
-    build: ./config-ledger
+    build: ./time-tracker
     command: ["python", "-m", "app.init_keys"]
     restart: "no"
     environment:
-      APP_ID: config-ledger
-      LEDGER_ID: app_config_ledger
-      SIGNING_KEY_PATH: /data/keys/config-ledger.pem
-      PUBLIC_KEY_EXPORT_PATH: /data/public-keys/config-ledger.pub.pem
+      APP_ID: time-tracker
+      LEDGER_IDS: work_types,verified_days
+      SIGNING_KEY_PATH: /data/keys/time-tracker.pem
+      PUBLIC_KEY_EXPORT_PATH: /data/public-keys/time-tracker.pub.pem
       ALLOWLIST_PATH: /data/config/allowlist.json
       CHECKPOINT_DIR: /data/checkpoint-store
     volumes:
       - signing_keys:/data/keys
       - public_keys:/data/public-keys
       - checkpoint_config:/data/config
-      - checkpoint_data:/data/checkpoint-store
+      - ./checkpoints:/data/checkpoint-store
 
-  config-ledger:
-    build: ./config-ledger
+  time-tracker-1:
+    build: ./time-tracker
     ports:
       - "8001:8000"
     volumes:
@@ -48,13 +48,13 @@ services:
     environment:
       MONGO_URI: mongodb://mongodb:27017/
       MONGO_DB: hello_dapr
-      APP_ID: config-ledger
-      LEDGER_ID: app_config_ledger
+      APP_ID: time-tracker
+      INSTANCE_ID: time-tracker-1
       DAPR_HTTP_URL: http://localhost:3500
       DAPR_PUBSUB_NAME: pubsub
       LEDGER_TOPIC: ledger-entries
-      LOCAL_SIGNING_KEY_PATH: /data/keys/config-ledger.pem
-      LOCAL_PUBLIC_KEY_PATH: /data/public-keys/config-ledger.pub.pem
+      LOCAL_SIGNING_KEY_PATH: /data/keys/time-tracker.pem
+      LOCAL_PUBLIC_KEY_PATH: /data/public-keys/time-tracker.pub.pem
       OUTBOX_RETRY_INTERVAL_SECONDS: "5"
       ATTEST_INTERVAL_SECONDS: "15"
       AUTH_MODE: ${AUTH_MODE:-insecure-headers}
@@ -71,13 +71,13 @@ services:
       init-keys:
         condition: service_completed_successfully
 
-  config-ledger-dapr:
+  time-tracker-1-dapr:
     image: daprio/daprd:1.15.4
     command:
       [
         "./daprd",
         "-app-id",
-        "config-ledger",
+        "time-tracker",
         "-app-port",
         "8000",
         "-dapr-http-port",
@@ -87,9 +87,102 @@ services:
       ]
     volumes:
       - ./dapr/components:/components:ro
-    network_mode: "service:config-ledger"
+    network_mode: "service:time-tracker-1"
     depends_on:
-      - config-ledger
+      - time-tracker-1
+      - redis
+
+  time-tracker-2:
+    build: ./time-tracker
+    ports:
+      - "8005:8000"
+    volumes:
+      - signing_keys:/data/keys
+      - public_keys:/data/public-keys
+    environment:
+      MONGO_URI: mongodb://mongodb:27017/
+      MONGO_DB: hello_dapr
+      APP_ID: time-tracker
+      INSTANCE_ID: time-tracker-2
+      DAPR_HTTP_URL: http://localhost:3500
+      DAPR_PUBSUB_NAME: pubsub
+      LEDGER_TOPIC: ledger-entries
+      LOCAL_SIGNING_KEY_PATH: /data/keys/time-tracker.pem
+      LOCAL_PUBLIC_KEY_PATH: /data/public-keys/time-tracker.pub.pem
+      OUTBOX_RETRY_INTERVAL_SECONDS: "5"
+      ATTEST_INTERVAL_SECONDS: "15"
+      AUTH_MODE: ${AUTH_MODE:-insecure-headers}
+      DEV_JWT_SECRET: ${DEV_JWT_SECRET:-dev-local-secret-change-me-32-bytes!}
+      DEV_JWT_AUDIENCE: ${DEV_JWT_AUDIENCE:-hello-dapr-backend}
+      DEV_JWT_ISSUER: ${DEV_JWT_ISSUER:-https://dev-local-issuer}
+      ENTRA_TENANT_ID: ${ENTRA_TENANT_ID:-}
+      ENTRA_CLIENT_ID: ${ENTRA_CLIENT_ID:-}
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      init-keys:
+        condition: service_completed_successfully
+
+  time-tracker-2-dapr:
+    image: daprio/daprd:1.15.4
+    command:
+      [
+        "./daprd",
+        "-app-id",
+        "time-tracker",
+        "-app-port",
+        "8000",
+        "-dapr-http-port",
+        "3500",
+        "-resources-path",
+        "/components",
+      ]
+    volumes:
+      - ./dapr/components:/components:ro
+    network_mode: "service:time-tracker-2"
+    depends_on:
+      - time-tracker-2
+      - redis
+
+  worktype-mirror:
+    build: ./worktype-mirror
+    ports:
+      - "8004:8000"
+    volumes:
+      - public_keys:/data/public-keys:ro
+    environment:
+      LOCAL_PUBLIC_KEY_PATH: /data/public-keys/time-tracker.pub.pem
+      EXPECTED_APP_ID: time-tracker
+      EXPECTED_LEDGER_ID: work_types
+      DAPR_PUBSUB_NAME: pubsub
+      LEDGER_TOPIC: ledger-entries
+    depends_on:
+      init-keys:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+  worktype-mirror-dapr:
+    image: daprio/daprd:1.15.4
+    command:
+      [
+        "./daprd",
+        "-app-id",
+        "worktype-mirror",
+        "-app-port",
+        "8000",
+        "-dapr-http-port",
+        "3500",
+        "-resources-path",
+        "/components",
+      ]
+    volumes:
+      - ./dapr/components:/components:ro
+    network_mode: "service:worktype-mirror"
+    depends_on:
+      - worktype-mirror
       - redis
 
   ledger-chaos:
@@ -101,13 +194,14 @@ services:
     environment:
       MONGO_URI: mongodb://mongodb:27017/
       MONGO_DB: hello_dapr
-      LEDGER_COLLECTION: app_config_ledger
-      TARGET_APP_ID: config-ledger
+      LEDGER_COLLECTIONS: work_types,verified_days
+      TARGET_APP_ID: time-tracker
       LEDGER_TOPIC: ledger-entries
       DAPR_HTTP_URL: http://localhost:3500
       DAPR_PUBSUB_NAME: pubsub
       DAPR_STATESTORE_NAME: statestore
-      SIGNING_KEY_PATH: /data/keys/config-ledger.pem
+      SIGNING_KEY_PATH: /data/keys/time-tracker.pem
+      REPLICA_URLS: http://time-tracker-1:8000,http://time-tracker-2:8000
     depends_on:
       mongodb:
         condition: service_healthy
@@ -149,7 +243,7 @@ services:
     volumes:
       - public_keys:/data/public-keys:ro
       - checkpoint_config:/data/config:ro
-      - checkpoint_data:/data/checkpoint-store
+      - ./checkpoints:/data/checkpoint-store
     environment:
       CHECKPOINT_STORAGE_BACKEND: file
       CHECKPOINT_DIR: /data/checkpoint-store
@@ -213,8 +307,12 @@ services:
     ports:
       - "8080:80"
     depends_on:
-      - config-ledger
-      - config-ledger-dapr
+      - time-tracker-1
+      - time-tracker-1-dapr
+      - time-tracker-2
+      - time-tracker-2-dapr
+      - worktype-mirror
+      - worktype-mirror-dapr
       - ledger-chaos
       - ledger-chaos-dapr
       - ledger-checkpoint
@@ -225,4 +323,3 @@ volumes:
   signing_keys:
   public_keys:
   checkpoint_config:
-  checkpoint_data:

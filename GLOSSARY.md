@@ -54,8 +54,13 @@ _Avoid_: backup, snapshot
 An integrity failure detected by the **Checkpoint Receiver** that halts the affected **Ledger Stream** until operator review.
 _Avoid_: error, warning
 
-## Config Ledger
+## Time Tracker & Mirror
 
-**Config Key**:
-A named **Ledger Stream** in the `config-ledger` service whose **Ledger Entries** hold versioned configuration snapshots in `payload`.
-_Avoid_: config name, key ID
+**Work Type**:
+A named **Ledger Stream** in `time-tracker`'s `work_types` ledger whose **Ledger Entries** hold `{type, label, color}` definitions.
+
+**Verified Day**:
+A named **Ledger Stream** (keyed by `user`) in `time-tracker`'s `verified_days` ledger whose **Ledger Entries** hold `{user, entries}` tuples `(work_type, version, start_hour, end_hour)`.
+
+**WorkType Mirror**:
+The independent in-memory consumer (`worktype-mirror`) that subscribes to `ledger-entries`, verifies `work_types` events using `time-tracker`'s ES256 public key, and keeps the last-seen entry per stream key.

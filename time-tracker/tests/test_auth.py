@@ -3,7 +3,6 @@ from __future__ import annotations
 import base64
 import importlib.util
 import json
-import sys
 import unittest
 from pathlib import Path
 
@@ -27,7 +26,7 @@ class TestDaprLedgerReferenceAuth(unittest.TestCase):
             audience="hello-dapr-backend",
             issuer="https://dev-local-issuer",
             ttl_seconds=300,
-            roles=["Config.Admin", "Config.Reader"],
+            roles=["TimeTracker.Admin", "TimeTracker.Reader"],
         )
         auth = Authenticator(
             mode="local",
@@ -39,7 +38,7 @@ class TestDaprLedgerReferenceAuth(unittest.TestCase):
         self.assertEqual(
             identity,
             AuthenticatedActor(
-                actor="alice@example.com", roles=("Config.Admin", "Config.Reader")
+                actor="alice@example.com", roles=("TimeTracker.Admin", "TimeTracker.Reader")
             ),
         )
 
@@ -67,8 +66,8 @@ class TestDaprLedgerReferenceAuth(unittest.TestCase):
             "auth_typ": "aad",
             "claims": [
                 {"typ": "preferred_username", "val": "bob@example.com"},
-                {"typ": "roles", "val": "Config.Admin"},
-                {"typ": "roles", "val": "Config.Reader"},
+                {"typ": "roles", "val": "TimeTracker.Admin"},
+                {"typ": "roles", "val": "TimeTracker.Reader"},
             ],
         }
         encoded = base64.b64encode(json.dumps(principal_payload).encode("utf-8")).decode("ascii")
@@ -77,16 +76,20 @@ class TestDaprLedgerReferenceAuth(unittest.TestCase):
         identity = easy_auth.authenticate_headers({"X-MS-CLIENT-PRINCIPAL": encoded})
         self.assertEqual(
             identity,
-            AuthenticatedActor(actor="bob@example.com", roles=("Config.Admin", "Config.Reader")),
+            AuthenticatedActor(
+                actor="bob@example.com", roles=("TimeTracker.Admin", "TimeTracker.Reader")
+            ),
         )
 
         insecure = Authenticator(mode="insecure-headers")
         local_id = insecure.authenticate_headers(
-            {"X-Actor": "carol@example.com", "X-Roles": "Config.Admin, Config.Reader"}
+            {"X-Actor": "carol@example.com", "X-Roles": "TimeTracker.Admin, TimeTracker.Reader"}
         )
         self.assertEqual(
             local_id,
-            AuthenticatedActor(actor="carol@example.com", roles=("Config.Admin", "Config.Reader")),
+            AuthenticatedActor(
+                actor="carol@example.com", roles=("TimeTracker.Admin", "TimeTracker.Reader")
+            ),
         )
 
         entra_strict = Authenticator(mode="entra", tenant_id="tenant-123", audience="client-123")

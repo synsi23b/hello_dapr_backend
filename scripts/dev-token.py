@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate a local dev HS256 JWT accepted by config-ledger when AUTH_MODE=local."""
+"""Generate a local dev HS256 JWT accepted by time-tracker and ledger-checkpoint when AUTH_MODE=local."""
 
 from __future__ import annotations
 
@@ -49,7 +49,7 @@ def mint_dev_token(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Mint a local dev JWT for config-ledger")
+    parser = argparse.ArgumentParser(description="Mint a local dev JWT for time-tracker and ledger-checkpoint")
     parser.add_argument("--actor", default="alice@example.com", help="Actor identity claim")
     parser.add_argument(
         "--secret",
