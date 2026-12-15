@@ -107,10 +107,20 @@ class DaprStateClient:
             resp.raise_for_status()
 
 
+def _today_midnight_iso() -> str:
+    return (
+        datetime.now(timezone.utc)
+        .replace(hour=0, minute=0, second=0, microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
 def _default_payload(ledger_id: str, stream_key: str, *, chaos_tag: str = "CHAOS") -> dict[str, Any]:
     if ledger_id == "verified_days":
         return {
             "user": stream_key,
+            "date": _today_midnight_iso(),
             "entries": [["dev", 1, 9, 17]],
         }
     return {
@@ -268,6 +278,7 @@ async def build_fork_event(
     forked_payload = dict(latest_doc.get("payload") or _default_payload(ledger_id, stream_key))
     if ledger_id == "verified_days":
         forked_payload["user"] = stream_key
+        forked_payload.setdefault("date", _today_midnight_iso())
         raw_entries = list(forked_payload.get("entries") or [["dev", 1, 9, 17]])
         first = list(raw_entries[0])
         first[3] = 22 if first[3] != 22 else 21
@@ -321,6 +332,7 @@ def _build_race_payload(ledger_id: str, tag: str, round_idx: int) -> dict[str, A
         start = round_idx % 12
         end = start + 1 + (round_idx % 4)
         return {
+            "date": _today_midnight_iso(),
             "notes": f"race:{tag}:r{round_idx}",
             "entries": [{"work_type": "dev", "start_hour": start, "end_hour": end}],
         }

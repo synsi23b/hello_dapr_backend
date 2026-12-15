@@ -24,15 +24,18 @@ from dapr_ledger.publisher import EventPublisher
 from dapr_ledger.reference.auth import AuthenticatedActor, Authenticator, get_current_actor
 from dapr_ledger.signing import KeyResolver, Signer
 from dapr_ledger.storage import LedgerStorage
+from dapr_ledger.verification import verify_entry
 from fastapi import Depends, FastAPI, HTTPException, Request, status
 
 from app.models import (
     AttestResponse,
+    CondensedDaySummary,
     MultiAttestResponse,
     VerifiedDay,
     WorkType,
     WriteVerifiedDayRequest,
     WriteWorkTypeRequest,
+    normalize_midnight_utc,
 )
 
 logger = logging.getLogger(__name__)
@@ -67,6 +70,7 @@ def create_app(
     instance_id: str | None = None,
     work_types_ledger_id: str = "work_types",
     verified_days_ledger_id: str = "verified_days",
+    verified_days_collection: Any = None,
     background_worker: bool = True,
 ) -> FastAPI:
     """Create the time-tracker FastAPI application backed by dapr-ledger."""
@@ -78,13 +82,17 @@ def create_app(
         resolved_app_id = app_id or os.getenv("APP_ID", "time-tracker")
         mongo_client: Any = None
         resolved_storage = storage
+        resolved_vd_col = verified_days_collection
         if resolved_storage is None:
             from pymongo import AsyncMongoClient
 
             mongo_uri = os.getenv("MONGO_URI", "mongodb://mongodb:27017/")
             mongo_db = os.getenv("MONGO_DB", "hello_dapr")
             mongo_client = AsyncMongoClient(mongo_uri)
-            resolved_storage = MongoLedgerStorage(mongo_client[mongo_db])
+            db = mongo_client[mongo_db]
+            resolved_storage = MongoLedgerStorage(db)
+            if resolved_vd_col is None:
+                resolved_vd_col = db[verified_days_ledger_id]
 
         resolved_signer = signer
         if resolved_signer is None:
@@ -134,10 +142,19 @@ def create_app(
             await ledger.ensure_indexes()
             with contextlib.suppress(Exception):
                 await ledger.verify_all()
+        if resolved_vd_col is not None:
+            with contextlib.suppress(Exception):
+                await resolved_vd_col.create_index(
+                    [("stream_key", 1), ("payload.date", -1), ("version", -1)],
+                    name="verified_days_condensed_idx",
+                )
 
         app.state.runtime = runtime
         app.state.work_types = work_types
         app.state.verified_days = verified_days
+        app.state.storage = resolved_storage
+        app.state.key_resolver = resolved_key_resolver
+        app.state.verified_days_collection = resolved_vd_col
         app.state.signer = resolved_signer
         app.state.authenticator = authenticator or Authenticator.from_env()
         app.state.mongo_client = mongo_client
@@ -382,12 +399,123 @@ def create_app(
     ):
         return await _verified_days(request).verify_all()
 
+    async def _load_condensed_days(
+        request: Request, *, user: str | None = None
+    ) -> list[CondensedDaySummary]:
+        """Query MongoDB (or fallback storage) for the newest entry per (user, date)."""
+        vd_ledger = _verified_days(request)
+        vd_col = request.app.state.verified_days_collection
+        groups: list[dict[str, Any]] = []
+
+        if vd_col is not None:
+            pipeline: list[dict[str, Any]] = []
+            if user is not None:
+                pipeline.append({"$match": {"stream_key": user}})
+            pipeline.extend(
+                [
+                    {"$sort": {"stream_key": 1, "payload.date": -1, "version": -1}},
+                    {
+                        "$group": {
+                            "_id": {"user": "$stream_key", "date": "$payload.date"},
+                            "latest": {"$first": "$$ROOT"},
+                            "revisions_for_day": {"$sum": 1},
+                            "versions": {"$push": "$version"},
+                        }
+                    },
+                    {"$sort": {"_id.user": 1, "_id.date": -1}},
+                ]
+            )
+            cursor = await vd_col.aggregate(pipeline)
+            groups = await cursor.to_list(length=None)
+        else:
+            raw_storage: LedgerStorage = request.app.state.storage
+            keys = [user] if user is not None else await raw_storage.list_stream_keys(vd_ledger.ledger_id)
+            buckets: dict[tuple[str, str], list[dict[str, Any]]] = {}
+            for sk in keys:
+                docs = await raw_storage.get_history(vd_ledger.ledger_id, sk)
+                for item in docs:
+                    doc = item if isinstance(item, dict) else item.model_dump(mode="json")
+                    payload = doc.get("payload") or {}
+                    day_key = str(payload.get("date") or doc.get("timestamp") or "")
+                    buckets.setdefault((sk, day_key), []).append(doc)
+            for (sk, day_key), bucket in buckets.items():
+                bucket.sort(key=lambda d: int(d.get("version", 0)), reverse=True)
+                groups.append(
+                    {
+                        "_id": {"user": sk, "date": day_key},
+                        "latest": bucket[0],
+                        "revisions_for_day": len(bucket),
+                        "versions": [int(d.get("version", 0)) for d in bucket],
+                    }
+                )
+            groups.sort(key=lambda g: g["_id"]["date"], reverse=True)
+            groups.sort(key=lambda g: g["_id"]["user"])
+
+        resolver: KeyResolver = request.app.state.key_resolver
+        summaries: list[CondensedDaySummary] = []
+        for group in groups:
+            latest = dict(group["latest"])
+            mongo_id = str(latest.pop("_id")) if "_id" in latest else None
+            payload = latest.get("payload") or {}
+            raw_entries = payload.get("entries") or []
+            entries = [
+                (str(e[0]), int(e[1]), int(e[2]), int(e[3]))
+                for e in raw_entries
+            ]
+            raw_date = payload.get("date") or latest.get("timestamp")
+            day_dt = normalize_midnight_utc(raw_date)
+            ver = await verify_entry(
+                latest,
+                entry_hash=str(latest.get("entry_hash", "")),
+                key_id=str(latest.get("key_id", "")),
+                algorithm=str(latest.get("algorithm", "")),
+                signature=str(latest.get("signature", "")),
+                key_resolver=resolver,
+            )
+            summaries.append(
+                CondensedDaySummary(
+                    user=str(latest.get("stream_key") or payload.get("user", "")),
+                    date=day_dt,
+                    version=int(latest["version"]),
+                    revisions_for_day=int(group["revisions_for_day"]),
+                    versions_for_day=sorted(int(v) for v in group["versions"]),
+                    entries=entries,
+                    total_hours=sum(e[3] - e[2] for e in entries),
+                    actor=str(latest.get("actor", "")),
+                    notes=str(latest.get("notes", "")),
+                    timestamp=str(latest.get("timestamp", "")),
+                    entry_hash=str(latest.get("entry_hash", "")),
+                    key_id=str(latest.get("key_id", "")),
+                    algorithm=str(latest.get("algorithm", "")),
+                    status="valid" if ver.is_valid else "tampered",
+                    tamper_reasons=list(ver.tamper_reasons),
+                    mongo_id=mongo_id,
+                )
+            )
+        return summaries
+
+    @app.get("/days/condensed", response_model=list[CondensedDaySummary])
+    async def list_condensed_days(
+        request: Request,
+        user: str | None = None,
+        _actor: AuthenticatedActor = Depends(get_current_actor),
+    ):
+        return await _load_condensed_days(request, user=user)
+
     @app.post("/days/attest", response_model=AttestResponse)
     async def attest_days(
         request: Request,
         _actor: AuthenticatedActor = Depends(get_current_actor),
     ):
         return await _attest_ledger(_verified_days(request))
+
+    @app.get("/days/{user}/condensed", response_model=list[CondensedDaySummary])
+    async def list_user_condensed_days(
+        user: str,
+        request: Request,
+        _actor: AuthenticatedActor = Depends(get_current_actor),
+    ):
+        return await _load_condensed_days(request, user=user)
 
     @app.get("/days/{user}", response_model=LedgerEntry[VerifiedDay])
     async def get_latest_day(
@@ -449,7 +577,7 @@ def create_app(
                 )
             resolved_entries.append((item.work_type, resolved_ver, item.start_hour, item.end_hour))
 
-        payload = VerifiedDay(user=user, entries=resolved_entries)
+        payload = VerifiedDay(user=user, date=body.date, entries=resolved_entries)
         return await _append_entry(
             _verified_days(request),
             payload,

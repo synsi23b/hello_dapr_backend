@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.init_keys import init_local_keys  # noqa: E402
 from app.main import create_app  # noqa: E402
+from app.models import VerifiedDay  # noqa: E402
 
 
 class RecordingPublisher:
@@ -146,6 +147,7 @@ class TestInitKeysAndTimeTrackerApp(unittest.IsolatedAsyncioTestCase):
                         "/days/alice",
                         headers=headers,
                         json={
+                            "date": "2026-12-14T15:30:00Z",
                             "notes": "verify monday hours",
                             "entries": [
                                 {"work_type": "dev", "start_hour": 8, "end_hour": 12},
@@ -156,6 +158,7 @@ class TestInitKeysAndTimeTrackerApp(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(d1.status_code, 201, d1.text)
                     day_data = d1.json()
                     self.assertEqual(day_data["version"], 1)
+                    self.assertEqual(day_data["payload"]["date"], "2026-12-14T00:00:00Z")
                     self.assertEqual(
                         day_data["payload"]["entries"],
                         [["dev", 2, 8, 12], ["dev", 1, 13, 17]],
@@ -283,6 +286,211 @@ class TestInitKeysAndTimeTrackerApp(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(len(v1_check.json()), len(v2_check.json()))
                     versions = [item["entry"]["version"] for item in v1_check.json()]
                     self.assertEqual(versions, list(range(1, len(versions) + 1)))
+
+    async def test_verified_day_date_normalization_and_condensed_view(self) -> None:
+        # Date normalization to UTC 00:00:00Z
+        for raw in ("2026-12-15", "2026-12-15T14:35:00Z", "2026-12-15T09:00:00+02:00"):
+            vd = VerifiedDay(user="alice", date=raw, entries=[("dev", 1, 8, 12)])
+            self.assertEqual(vd.model_dump(mode="json")["date"], "2026-12-15T00:00:00Z")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            signer = LocalSigner(
+                root / "keys" / "time-tracker.pem",
+                public_key_export_path=root / "public" / "time-tracker.pub.pem",
+            )
+            resolver = LocalPemKeyResolver(key_path=root / "public")
+            storage = InMemoryLedgerStorage()
+            app = create_app(
+                storage=storage,
+                signer=signer,
+                key_resolver=resolver,
+                publisher=RecordingPublisher(),
+                authenticator=Authenticator(mode="insecure-headers"),
+                background_worker=False,
+            )
+            headers = {"X-Actor": "alice@example.com", "X-Roles": "TimeTracker.Admin"}
+
+            async with app.router.lifespan_context(app):
+                transport = httpx2.ASGITransport(app=app)
+                async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+                    await client.post(
+                        "/work-types/dev",
+                        headers=headers,
+                        json={"notes": "add dev", "value": {"label": "Dev", "color": "#3b82f6"}},
+                    )
+                    # v1: 2026-12-14 (4h)
+                    r1 = await client.post(
+                        "/days/alice",
+                        headers=headers,
+                        json={
+                            "date": "2026-12-14",
+                            "notes": "monday draft",
+                            "entries": [{"work_type": "dev", "start_hour": 8, "end_hour": 12}],
+                        },
+                    )
+                    self.assertEqual(r1.status_code, 201)
+                    # v2: 2026-12-15 (8h)
+                    r2 = await client.post(
+                        "/days/alice",
+                        headers=headers,
+                        json={
+                            "date": "2026-12-15T18:00:00Z",
+                            "notes": "tuesday full day",
+                            "entries": [{"work_type": "dev", "start_hour": 9, "end_hour": 17}],
+                        },
+                    )
+                    self.assertEqual(r2.status_code, 201)
+                    # v3: 2026-12-14 revised (8h)
+                    r3 = await client.post(
+                        "/days/alice",
+                        headers=headers,
+                        json={
+                            "date": "2026-12-14T23:59:59Z",
+                            "notes": "monday revised with afternoon",
+                            "entries": [
+                                {"work_type": "dev", "start_hour": 8, "end_hour": 12},
+                                {"work_type": "dev", "start_hour": 13, "end_hour": 17},
+                            ],
+                        },
+                    )
+                    self.assertEqual(r3.status_code, 201)
+
+                    # Full history retains all 3 versions
+                    hist = await client.get("/days/alice/history", headers=headers)
+                    self.assertEqual(hist.status_code, 200)
+                    self.assertEqual([e["version"] for e in hist.json()], [1, 2, 3])
+
+                    # Condensed view returns 2 days: 2026-12-15 (v2) and 2026-12-14 (v3)
+                    cond = await client.get("/days/condensed", headers=headers)
+                    self.assertEqual(cond.status_code, 200, cond.text)
+                    rows = cond.json()
+                    self.assertEqual(len(rows), 2)
+                    self.assertEqual(rows[0]["date"], "2026-12-15T00:00:00Z")
+                    self.assertEqual(rows[0]["version"], 2)
+                    self.assertEqual(rows[0]["revisions_for_day"], 1)
+                    self.assertEqual(rows[0]["total_hours"], 8)
+                    self.assertEqual(rows[0]["status"], "valid")
+
+                    self.assertEqual(rows[1]["date"], "2026-12-14T00:00:00Z")
+                    self.assertEqual(rows[1]["version"], 3)
+                    self.assertEqual(rows[1]["revisions_for_day"], 2)
+                    self.assertEqual(rows[1]["versions_for_day"], [1, 3])
+                    self.assertEqual(rows[1]["total_hours"], 8)
+                    self.assertEqual(rows[1]["status"], "valid")
+
+                    # Tamper v3 in storage -> condensed view marks 2026-12-14 tampered
+                    storage._docs["verified_days"][2]["notes"] = "TAMPERED_NOTES"
+                    cond_tampered = await client.get("/days/alice/condensed", headers=headers)
+                    self.assertEqual(cond_tampered.status_code, 200)
+                    by_date = {r["date"][:10]: r for r in cond_tampered.json()}
+                    self.assertEqual(by_date["2026-12-15"]["status"], "valid")
+                    self.assertEqual(by_date["2026-12-14"]["status"], "tampered")
+
+    async def test_condensed_view_uses_mongodb_aggregation_pipeline(self) -> None:
+        class _FakeAggCursor:
+            def __init__(self, docs: list[dict[str, Any]]) -> None:
+                self._docs = docs
+
+            async def to_list(self, length: int | None = None) -> list[dict[str, Any]]:
+                return self._docs[:length] if length is not None else list(self._docs)
+
+        class _FakeMongoCollection:
+            def __init__(self, storage: InMemoryLedgerStorage) -> None:
+                self._storage = storage
+                self.indexes: list[Any] = []
+                self.pipelines: list[list[dict[str, Any]]] = []
+
+            async def create_index(self, keys: Any, **kwargs: Any) -> str:
+                self.indexes.append((keys, kwargs))
+                return kwargs.get("name", "idx")
+
+            async def aggregate(self, pipeline: list[dict[str, Any]]) -> _FakeAggCursor:
+                self.pipelines.append(pipeline)
+                docs = [dict(d, _id=f"oid-{d['stream_key']}-v{d['version']}") for d in self._storage._docs.get("verified_days", [])]
+                for stage in pipeline:
+                    if "$match" in stage:
+                        m = stage["$match"]
+                        docs = [d for d in docs if all(d.get(k) == v for k, v in m.items())]
+                docs.sort(key=lambda d: (d["stream_key"], d["payload"]["date"], d["version"]), reverse=True)
+                grouped: dict[tuple[str, str], dict[str, Any]] = {}
+                for d in docs:
+                    gk = (d["stream_key"], d["payload"]["date"])
+                    if gk not in grouped:
+                        grouped[gk] = {
+                            "_id": {"user": d["stream_key"], "date": d["payload"]["date"]},
+                            "latest": d,
+                            "revisions_for_day": 0,
+                            "versions": [],
+                        }
+                    grouped[gk]["revisions_for_day"] += 1
+                    grouped[gk]["versions"].append(d["version"])
+                out = list(grouped.values())
+                out.sort(key=lambda g: g["_id"]["date"], reverse=True)
+                out.sort(key=lambda g: g["_id"]["user"])
+                return _FakeAggCursor(out)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            signer = LocalSigner(
+                root / "keys" / "time-tracker.pem",
+                public_key_export_path=root / "public" / "time-tracker.pub.pem",
+            )
+            resolver = LocalPemKeyResolver(key_path=root / "public")
+            storage = InMemoryLedgerStorage()
+            fake_col = _FakeMongoCollection(storage)
+            app = create_app(
+                storage=storage,
+                signer=signer,
+                key_resolver=resolver,
+                publisher=RecordingPublisher(),
+                authenticator=Authenticator(mode="insecure-headers"),
+                verified_days_collection=fake_col,
+                background_worker=False,
+            )
+            headers = {"X-Actor": "alice@example.com", "X-Roles": "TimeTracker.Admin"}
+
+            async with app.router.lifespan_context(app):
+                self.assertEqual(len(fake_col.indexes), 1)
+                async with httpx2.AsyncClient(
+                    transport=httpx2.ASGITransport(app=app), base_url="http://test"
+                ) as client:
+                    await client.post(
+                        "/work-types/dev",
+                        headers=headers,
+                        json={"notes": "add dev", "value": {"label": "Dev", "color": "#3b82f6"}},
+                    )
+                    await client.post(
+                        "/days/alice",
+                        headers=headers,
+                        json={
+                            "date": "2026-12-14",
+                            "notes": "v1",
+                            "entries": [{"work_type": "dev", "start_hour": 8, "end_hour": 12}],
+                        },
+                    )
+                    await client.post(
+                        "/days/alice",
+                        headers=headers,
+                        json={
+                            "date": "2026-12-14",
+                            "notes": "v2",
+                            "entries": [{"work_type": "dev", "start_hour": 8, "end_hour": 16}],
+                        },
+                    )
+                    res = await client.get("/days/alice/condensed", headers=headers)
+                    self.assertEqual(res.status_code, 200, res.text)
+                    rows = res.json()
+                    self.assertEqual(len(rows), 1)
+                    self.assertEqual(rows[0]["version"], 2)
+                    self.assertEqual(rows[0]["mongo_id"], "oid-alice-v2")
+                    self.assertEqual(rows[0]["revisions_for_day"], 2)
+                    self.assertEqual(rows[0]["total_hours"], 8)
+                    self.assertEqual(fake_col.pipelines[0][0], {"$match": {"stream_key": "alice"}})
+                    self.assertEqual(
+                        fake_col.pipelines[0][1],
+                        {"$sort": {"stream_key": 1, "payload.date": -1, "version": -1}},
+                    )
 
 
 if __name__ == "__main__":

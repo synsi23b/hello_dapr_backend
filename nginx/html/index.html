@@ -234,6 +234,17 @@
       gap: 6px;
       align-items: end;
     }
+    .time-chip-row { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+    .time-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      background: rgba(15, 23, 42, 0.9);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 3px 8px;
+      font-size: 12px;
+    }
   </style>
 </head>
 <body>
@@ -377,7 +388,10 @@
           <label>User (stream key)
             <input id="dayUser" value="alice" required />
           </label>
-          <label>Ledger Notes
+          <label>Work Date (UTC 00:00:00Z)
+            <input id="dayDate" type="date" required />
+          </label>
+          <label style="grid-column:1 / -1">Ledger Notes
             <input id="dayNotes" value="verify monday hours" required />
           </label>
           <div id="timeBlocksContainer" style="grid-column:1 / -1;display:flex;flex-direction:column;gap:6px"></div>
@@ -393,7 +407,8 @@
           <div id="workTypesList" style="margin-top:8px"></div>
         </div>
         <div>
-          <strong style="font-size:13px">Verified Days (<code>verified_days</code>)</strong>
+          <strong style="font-size:13px">Verified Days &mdash; Condensed Daily View (<code>GET /days/condensed</code>)</strong>
+          <div class="sub" style="margin-top:2px">MongoDB aggregation returns the newest version (highest <code>version</code>) per user &amp; day. The WORM Checkpointer above keeps all historical versions (<code>v1..vN</code>).</div>
           <div id="daysList" style="margin-top:8px"></div>
         </div>
       </section>
@@ -559,7 +574,8 @@
       container.appendChild(row);
     }
 
-    // Default two blocks like the dapr-ledger README example
+    // Default date (today UTC) and two blocks like the dapr-ledger README example
+    document.getElementById("dayDate").value = new Date().toISOString().slice(0, 10);
     addTimeBlockRow("dev", 8, 12);
     addTimeBlockRow("dev", 13, 17);
 
@@ -597,6 +613,7 @@
       e.preventDefault();
       setBanner("producerFeedback", "", "");
       const user = document.getElementById("dayUser").value.trim();
+      const dayDate = document.getElementById("dayDate").value;
       const rows = Array.from(document.querySelectorAll("#timeBlocksContainer .block-row"));
       if (rows.length === 0) {
         setBanner("producerFeedback", "err", "Add at least one time block.");
@@ -617,6 +634,7 @@
           method: "POST",
           headers: authHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify({
+            date: `${dayDate}T00:00:00Z`,
             notes: document.getElementById("dayNotes").value.trim(),
             entries
           })
@@ -624,7 +642,7 @@
         const inst = res.headers.get("x-instance-id") || "time-tracker";
         const data = await res.json();
         if (!res.ok) throw new Error(typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail));
-        setBanner("producerFeedback", "ok", `<strong>${esc(inst)}</strong> appended <code>verified_days/${esc(user)}</code> v${esc(data.version)} (<code>${esc(data.entry_hash.slice(0, 12))}...</code>)`);
+        setBanner("producerFeedback", "ok", `<strong>${esc(inst)}</strong> appended <code>verified_days/${esc(user)}</code> (${esc(dayDate)}) v${esc(data.version)} (<code>${esc(data.entry_hash.slice(0, 12))}...</code>)`);
         await new Promise(r => setTimeout(r, 300));
         await refreshAll();
       } catch (err) {
@@ -635,12 +653,13 @@
     async function verifyAllLedgers() {
       setBanner("producerFeedback", "", "");
       try {
-        const [wts, days] = await Promise.all([
+        const [wts, days, condensed] = await Promise.all([
           api("/api/time-tracker/work-types/verify", { headers: authHeaders() }),
-          api("/api/time-tracker/days/verify", { headers: authHeaders() })
+          api("/api/time-tracker/days/verify", { headers: authHeaders() }),
+          api("/api/time-tracker/days/condensed", { headers: authHeaders() })
         ]);
         renderProducerStreams("workTypesList", wts, "work-types");
-        renderProducerStreams("daysList", days, "days");
+        renderCondensedDays(condensed, wts);
         const tampered = [...wts, ...days].filter(s => s.status === "tampered").length;
         setBanner(
           "producerFeedback",
@@ -867,6 +886,7 @@ replica_verifications: ${esc(JSON.stringify(res.replica_verifications, null, 2))
           `/api/checkpoint/checkpoints/${encodeURIComponent(appId)}/${encodeURIComponent(ledgerId)}/${encodeURIComponent(streamKey)}/${version}`,
           { headers: authHeaders() }
         );
+        const dayLine = rec.entry?.payload?.date ? `date: ${esc(rec.entry.payload.date)}\n` : "";
         document.getElementById("checkpointDetailBox").innerHTML = `
           <div class="card valid">
             <div class="panel-head">
@@ -879,7 +899,7 @@ entry_hash: ${esc(rec.entry_hash)}
 accepted_at: ${esc(rec.accepted_at)}
 key_id: ${esc(rec.key_id)} (${esc(rec.algorithm)})
 actor: ${esc(rec.entry.actor)} | notes: ${esc(rec.entry.notes)}
-payload: ${esc(JSON.stringify(rec.entry.payload, null, 2))}</pre>
+${dayLine}payload: ${esc(JSON.stringify(rec.entry.payload, null, 2))}</pre>
           </div>
         `;
       } catch (err) {
@@ -1146,12 +1166,53 @@ prev_hash: ${esc(e.prev_hash ?? "null")}</pre>
           }).join("");
     }
 
+    function renderCondensedDays(days, workTypes = []) {
+      const wtMap = {};
+      for (const wt of workTypes || []) {
+        if (wt.payload?.type) wtMap[wt.payload.type] = wt.payload;
+      }
+      document.getElementById("daysList").innerHTML = days.length === 0
+        ? `<div class="card"><pre>No verified days yet. Log a day above.</pre></div>`
+        : days.map(d => {
+            const isoDate = String(d.date || "");
+            const shortDate = isoDate.slice(0, 10);
+            const revText = d.revisions_for_day > 1
+              ? `latest of ${d.revisions_for_day} versions (${d.versions_for_day.map(v => `v${v}`).join(", ")})`
+              : `v${d.version}`;
+            const chips = (d.entries || []).map(([wt, ver, start, end]) => {
+              const color = wtMap[wt]?.color || "#38bdf8";
+              const label = wtMap[wt]?.label || wt;
+              return `<span class="time-chip"><span class="swatch" style="background:${esc(color)};margin-right:0"></span><strong>${esc(label)}</strong> <small style="color:var(--muted)">(${esc(wt)} v${esc(ver)})</small> ${String(start).padStart(2, "0")}:00&ndash;${String(end).padStart(2, "0")}:00</span>`;
+            }).join("");
+            return `
+              <div class="card ${esc(d.status)}">
+                <div class="panel-head">
+                  <span>
+                    <strong>${esc(d.user)}</strong> &bull; <strong>${esc(shortDate)}</strong>
+                    <span class="badge ledger">${esc(d.total_hours)}h</span>
+                    <span class="badge attest">${esc(revText)}</span>
+                  </span>
+                  <span class="badge ${esc(d.status)}">${esc(d.status)}</span>
+                </div>
+                <div class="time-chip-row">${chips}</div>
+                ${(d.tamper_reasons || []).length ? `<pre style="color:var(--tampered)">reasons: ${esc(d.tamper_reasons.join(", "))}</pre>` : ""}
+                <pre>date: ${esc(isoDate)} | mongo _id: ${esc(d.mongo_id || "(memory)")}
+actor: ${esc(d.actor)} | notes: ${esc(d.notes)}
+entry_hash: ${esc(d.entry_hash)}</pre>
+                <div class="actions">
+                  <button class="ghost" onclick="safeReadStream('days','${esc(d.user)}')">Safe Read (get_latest)</button>
+                </div>
+              </div>
+            `;
+          }).join("");
+    }
+
     async function refreshAll() {
       const [
         readyzRes, metricsRes, cursorsRes, incidentsRes,
         mirrorWtRes, mirrorRejRes,
         rep1Res, rep2Res,
-        wtListRes, daysListRes,
+        wtListRes, daysCondensedRes,
         chaosRes
       ] = await Promise.allSettled([
         api("/api/checkpoint/readyz"),
@@ -1163,7 +1224,7 @@ prev_hash: ${esc(e.prev_hash ?? "null")}</pre>
         api("/api/time-tracker-1/health"),
         api("/api/time-tracker-2/health"),
         api("/api/time-tracker/work-types", { headers: authHeaders() }),
-        api("/api/time-tracker/days", { headers: authHeaders() }),
+        api("/api/time-tracker/days/condensed", { headers: authHeaders() }),
         Promise.all([api("/api/chaos/ledger"), api("/api/chaos/events")])
       ]);
 
@@ -1177,14 +1238,15 @@ prev_hash: ${esc(e.prev_hash ?? "null")}</pre>
       r2.className = `badge ${rep2Res.status === "fulfilled" ? "ready" : "tampered"}`;
       r2.textContent = rep2Res.status === "fulfilled" ? `${rep2Res.value.instance_id}: OK` : "r2: DOWN";
 
+      const wtList = wtListRes.status === "fulfilled" ? wtListRes.value : [];
       if (wtListRes.status === "fulfilled") {
-        renderProducerStreams("workTypesList", wtListRes.value, "work-types");
+        renderProducerStreams("workTypesList", wtList, "work-types");
       }
-      if (daysListRes.status === "fulfilled") {
-        renderProducerStreams("daysList", daysListRes.value, "days");
+      if (daysCondensedRes.status === "fulfilled") {
+        renderCondensedDays(daysCondensedRes.value, wtList);
       }
-      if (wtListRes.status === "rejected" || daysListRes.status === "rejected") {
-        const reason = wtListRes.reason?.message || daysListRes.reason?.message || "Failed to load time-tracker streams";
+      if (wtListRes.status === "rejected" || daysCondensedRes.status === "rejected") {
+        const reason = wtListRes.reason?.message || daysCondensedRes.reason?.message || "Failed to load time-tracker streams";
         setBanner("producerFeedback", "err", esc(reason));
       }
 
