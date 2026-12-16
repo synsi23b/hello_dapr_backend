@@ -126,3 +126,6 @@ dmypy.json
 # Local bind-mounted WORM checkpoints
 checkpoints/*
 !checkpoints/.gitkeep
+
+# Local generated dev TLS certs (cert-init)
+.certs/

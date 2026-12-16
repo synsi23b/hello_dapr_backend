@@ -17,6 +17,7 @@ import httpx2
 from dapr_ledger import DaprEventPublisher, LocalSigner
 from dapr_ledger.models import LedgerEntryAppendedEvent, LedgerEntryData
 from dapr_ledger.publisher import EventPublisher
+from dapr_ledger.signing import Signer
 from dapr_ledger.verification import canonical_entry_digest, utc_now_iso
 from fastapi import FastAPI, HTTPException, Request, status
 from pydantic import BaseModel, Field
@@ -140,7 +141,7 @@ async def sign_entry_event(
     payload: dict[str, Any],
     actor: str,
     notes: str,
-    signer: LocalSigner,
+    signer: Signer,
     corrupt_signature: bool = False,
 ) -> LedgerEntryAppendedEvent:
     """Build and sign a LedgerEntryAppendedEvent compatible with dapr-ledger."""
@@ -177,7 +178,7 @@ async def build_bad_signature_event(
     ledger_id: str,
     stream_key: str,
     latest_doc: dict[str, Any] | None,
-    signer: LocalSigner,
+    signer: Signer,
 ) -> LedgerEntryAppendedEvent:
     version = int(latest_doc["version"]) + 1 if latest_doc else 1
     prev_hash = str(latest_doc["entry_hash"]) if latest_doc else None
@@ -225,7 +226,7 @@ async def build_spoof_app_event(
     ledger_id: str,
     stream_key: str,
     latest_doc: dict[str, Any] | None,
-    signer: LocalSigner,
+    signer: Signer,
 ) -> LedgerEntryAppendedEvent:
     version = int(latest_doc["version"]) + 1 if latest_doc else 1
     prev_hash = str(latest_doc["entry_hash"]) if latest_doc else None
@@ -249,7 +250,7 @@ async def build_version_gap_event(
     stream_key: str,
     latest_doc: dict[str, Any] | None,
     skip: int,
-    signer: LocalSigner,
+    signer: Signer,
 ) -> LedgerEntryAppendedEvent:
     base_version = int(latest_doc["version"]) if latest_doc else 0
     version = base_version + skip
@@ -273,7 +274,7 @@ async def build_fork_event(
     ledger_id: str,
     stream_key: str,
     latest_doc: dict[str, Any],
-    signer: LocalSigner,
+    signer: Signer,
 ) -> LedgerEntryAppendedEvent:
     forked_payload = dict(latest_doc.get("payload") or _default_payload(ledger_id, stream_key))
     if ledger_id == "verified_days":
@@ -312,7 +313,7 @@ async def build_bad_prev_hash_event(
     ledger_id: str,
     stream_key: str,
     latest_doc: dict[str, Any],
-    signer: LocalSigner,
+    signer: Signer,
 ) -> LedgerEntryAppendedEvent:
     return await sign_entry_event(
         app_id=app_id,
@@ -423,6 +424,17 @@ def create_app(
             }
             active_clients = owned_clients
 
+        vault_url = os.getenv("KEY_VAULT_URL", "").strip()
+        signer_backend = os.getenv("SIGNER_BACKEND", "").strip().lower() or (
+            "azure" if vault_url else "local"
+        )
+        if signer_backend not in ("azure", "local"):
+            raise ValueError(f"Unsupported SIGNER_BACKEND: {signer_backend!r}")
+        key_name = (
+            os.getenv("KEY_VAULT_KEY_NAME", "time-tracker-signing").strip()
+            or "time-tracker-signing"
+        )
+
         app.state.mongo_client = mongo_client
         app.state.collections = resolved_collections
         app.state.outbox_collection = resolved_outbox
@@ -432,6 +444,9 @@ def create_app(
         app.state.pubsub_name = pubsub_name
         app.state.state = resolved_state
         app.state.publisher = resolved_publisher
+        app.state.signer_backend = signer_backend
+        app.state.key_vault_url = vault_url
+        app.state.key_vault_key_name = key_name
         app.state.signing_key_path = signing_key_path or Path(
             os.getenv("SIGNING_KEY_PATH", "/data/keys/time-tracker.pem")
         )
@@ -441,6 +456,12 @@ def create_app(
         try:
             yield
         finally:
+            if app.state.cached_signer is not None:
+                close_signer = getattr(app.state.cached_signer, "close", None)
+                if callable(close_signer):
+                    res = close_signer()
+                    if inspect.isawaitable(res):
+                        await res
             for client in owned_clients.values():
                 await client.aclose()
             if publisher is None:
@@ -470,10 +491,30 @@ def create_app(
             )
         return col
 
-    def _get_compromised_signer(request: Request) -> LocalSigner:
+    def _get_compromised_signer(request: Request) -> Signer:
         cached = request.app.state.cached_signer
         if cached is not None:
             return cached
+        if request.app.state.signer_backend == "azure":
+            from dapr_ledger.azure import AzureKeyVaultSigner
+
+            vault_url = request.app.state.key_vault_url
+            key_name = request.app.state.key_vault_key_name
+            if not vault_url:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="KEY_VAULT_URL is not configured for Azure Key Vault signer",
+                )
+            try:
+                signer = AzureKeyVaultSigner(vault_url=vault_url, key_name=key_name)
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail=f"Key Vault signer unavailable: {exc}",
+                ) from exc
+            request.app.state.cached_signer = signer
+            return signer
+
         key_path: Path = request.app.state.signing_key_path
         if not key_path.exists():
             raise HTTPException(

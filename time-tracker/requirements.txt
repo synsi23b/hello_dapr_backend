@@ -1,1 +1,1 @@
-dapr-ledger[mongo,fastapi]==0.2.0
+dapr-ledger[mongo,fastapi,azure]==0.2.0

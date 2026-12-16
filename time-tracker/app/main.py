@@ -7,6 +7,7 @@ import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import dapr_ledger
 from dapr_ledger import (
@@ -48,6 +49,77 @@ def _optional_float(env_name: str, default: float) -> float | None:
     if raw.lower() in ("none", "off", "disabled"):
         return None
     return float(raw)
+
+
+def _parse_allowed_vault_hosts(raw_hosts: str, vault_url: str) -> tuple[str, ...]:
+    hosts = [h.strip() for h in raw_hosts.split(",") if h.strip()]
+    if hosts:
+        return tuple(hosts)
+    if vault_url:
+        parsed = urlparse(vault_url)
+        if parsed.hostname:
+            port = parsed.port
+            netloc = f"{parsed.hostname}:{port}" if port and port != 443 else parsed.hostname
+            return (netloc,)
+    return ()
+
+
+def _parse_allowed_key_names(raw_names: str) -> tuple[str, ...] | None:
+    names = tuple(n.strip() for n in raw_names.split(",") if n.strip())
+    return names or None
+
+
+def _build_signer_from_env() -> tuple[Signer, str]:
+    vault_url = os.getenv("KEY_VAULT_URL", "").strip()
+    backend = os.getenv("SIGNER_BACKEND", "").strip().lower() or ("azure" if vault_url else "local")
+    if backend == "azure":
+        from dapr_ledger.azure import AzureKeyVaultSigner
+
+        if not vault_url:
+            raise ValueError("KEY_VAULT_URL is required when SIGNER_BACKEND=azure")
+        key_name = os.getenv("KEY_VAULT_KEY_NAME", "time-tracker-signing").strip() or "time-tracker-signing"
+        return AzureKeyVaultSigner(vault_url=vault_url, key_name=key_name), "azure"
+    if backend == "local":
+        key_path = Path(os.getenv("LOCAL_SIGNING_KEY_PATH", "/data/keys/time-tracker.pem"))
+        pub_path = Path(os.getenv("LOCAL_PUBLIC_KEY_PATH", "/data/public-keys/time-tracker.pub.pem"))
+        return LocalSigner(key_path, public_key_export_path=pub_path), "local"
+    raise ValueError(f"Unsupported SIGNER_BACKEND: {backend!r}")
+
+
+def _build_key_resolver_from_env() -> tuple[KeyResolver, str]:
+    vault_url = os.getenv("KEY_VAULT_URL", "").strip()
+    raw_hosts = os.getenv("KEY_VAULT_ALLOWED_HOSTS", "").strip()
+    backend = os.getenv("KEY_RESOLVER_BACKEND", "").strip().lower() or (
+        "azure" if (raw_hosts or vault_url) else "local"
+    )
+    if backend == "azure":
+        from dapr_ledger.azure import AzureKeyVaultKeyResolver
+
+        hosts = _parse_allowed_vault_hosts(raw_hosts, vault_url)
+        if not hosts:
+            raise ValueError(
+                "KEY_VAULT_ALLOWED_HOSTS or KEY_VAULT_URL is required when KEY_RESOLVER_BACKEND=azure"
+            )
+        key_names = _parse_allowed_key_names(os.getenv("KEY_VAULT_ALLOWED_KEY_NAMES", ""))
+        return (
+            AzureKeyVaultKeyResolver(allowed_vault_hosts=hosts, allowed_key_names=key_names),
+            "azure",
+        )
+    if backend == "local":
+        pub_path = Path(os.getenv("LOCAL_PUBLIC_KEY_PATH", "/data/public-keys/time-tracker.pub.pem"))
+        key_dir = pub_path.parent if pub_path.is_file() or not pub_path.exists() else pub_path
+        return LocalPemKeyResolver(key_path=key_dir, reload_interval_seconds=2.0), "local"
+    raise ValueError(f"Unsupported KEY_RESOLVER_BACKEND: {backend!r}")
+
+
+async def _close_obj(obj: Any) -> None:
+    if obj is None:
+        return
+    close_fn = getattr(obj, "close", None)
+    if callable(close_fn):
+        res = close_fn()
+        if inspect.isawaitable(res):
+            await res
 
 
 def _tamper_detail(exc: LedgerTamperedError, *, instance_id: str) -> dict[str, Any]:
@@ -94,24 +166,17 @@ def create_app(
             if resolved_vd_col is None:
                 resolved_vd_col = db[verified_days_ledger_id]
 
+        owns_signer = signer is None
         resolved_signer = signer
+        signer_backend = "injected"
         if resolved_signer is None:
-            key_path = Path(os.getenv("LOCAL_SIGNING_KEY_PATH", "/data/keys/time-tracker.pem"))
-            pub_path = Path(
-                os.getenv("LOCAL_PUBLIC_KEY_PATH", "/data/public-keys/time-tracker.pub.pem")
-            )
-            resolved_signer = LocalSigner(key_path, public_key_export_path=pub_path)
+            resolved_signer, signer_backend = _build_signer_from_env()
 
+        owns_key_resolver = key_resolver is None
         resolved_key_resolver = key_resolver
+        key_resolver_backend = "injected"
         if resolved_key_resolver is None:
-            pub_path = Path(
-                os.getenv("LOCAL_PUBLIC_KEY_PATH", "/data/public-keys/time-tracker.pub.pem")
-            )
-            key_dir = pub_path.parent if pub_path.is_file() or not pub_path.exists() else pub_path
-            resolved_key_resolver = LocalPemKeyResolver(
-                key_path=key_dir,
-                reload_interval_seconds=2.0,
-            )
+            resolved_key_resolver, key_resolver_backend = _build_key_resolver_from_env()
 
         dapr_url = os.getenv("DAPR_HTTP_URL", "http://localhost:3500")
         pubsub_name = os.getenv("DAPR_PUBSUB_NAME", "pubsub")
@@ -156,6 +221,8 @@ def create_app(
         app.state.key_resolver = resolved_key_resolver
         app.state.verified_days_collection = resolved_vd_col
         app.state.signer = resolved_signer
+        app.state.signer_backend = signer_backend
+        app.state.key_resolver_backend = key_resolver_backend
         app.state.authenticator = authenticator or Authenticator.from_env()
         app.state.mongo_client = mongo_client
         app.state.instance_id = resolved_instance_id
@@ -163,6 +230,10 @@ def create_app(
             yield
         finally:
             await runtime.close()
+            if owns_signer:
+                await _close_obj(resolved_signer)
+            if owns_key_resolver:
+                await _close_obj(resolved_key_resolver)
             if mongo_client is not None:
                 res = mongo_client.close()
                 if inspect.isawaitable(res):
@@ -299,6 +370,8 @@ def create_app(
             "ledgers": [wt.ledger_id, vd.ledger_id],
             "key_id": request.app.state.signer.key_id,
             "algorithm": request.app.state.signer.algorithm,
+            "signer_backend": request.app.state.signer_backend,
+            "key_resolver_backend": request.app.state.key_resolver_backend,
             "dapr_ledger_version": dapr_ledger.__version__,
             "worker": worker_stats,
         }

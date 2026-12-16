@@ -1,8 +1,92 @@
 services:
+  cert-init:
+    image: alpine/openssl:latest
+    entrypoint: ["/bin/sh", "/cert-init.sh"]
+    restart: "no"
+    volumes:
+      - ./scripts/cert-init.sh:/cert-init.sh:ro
+      - ./.certs:/certs
+
+  azurite:
+    image: mcr.microsoft.com/azure-storage/azurite:latest
+    command:
+      [
+        "azurite",
+        "--blobHost",
+        "0.0.0.0",
+        "--queueHost",
+        "0.0.0.0",
+        "--tableHost",
+        "0.0.0.0",
+        "--blobPort",
+        "10000",
+        "--queuePort",
+        "10001",
+        "--tablePort",
+        "10002",
+        "--cert",
+        "/certs/dev.crt",
+        "--key",
+        "/certs/dev.key",
+        "--oauth",
+        "basic",
+        "--location",
+        "/data",
+      ]
+    volumes:
+      - ./.certs:/certs:ro
+      - azurite_data:/data
+    depends_on:
+      cert-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "const tls=require('tls');const s=tls.connect(10000,'127.0.0.1',{rejectUnauthorized:false},()=>{s.end();process.exit(0);});s.on('error',()=>process.exit(1));setTimeout(()=>process.exit(1),2000);",
+        ]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+      start_period: 3s
+
+  lowkey-vault:
+    image: nagyesta/lowkey-vault:7.4.38-ubi10-minimal
+    networks:
+      default:
+        aliases:
+          - lowkey.vault.azure.net
+    volumes:
+      - ./.certs:/certs:ro
+    environment:
+      LOWKEY_ARGS: >-
+        --server.port=8443
+        --server.ssl.key-store=file:/certs/dev.p12
+        --server.ssl.key-store-password=changeit
+        --server.ssl.key-store-type=PKCS12
+        --server.ssl.key-alias=lowkey
+        --LOWKEY_VAULT_ALIASES=localhost=lowkey.vault.azure.net:8443,localhost=lowkey-vault:8443
+        --LOWKEY_AUTH_RESOURCE=vault.azure.net:8443
+    depends_on:
+      cert-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "wget -q --no-check-certificate -O /dev/null https://127.0.0.1:8443/ping || curl -fk -o /dev/null https://127.0.0.1:8443/ping",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+      start_period: 10s
+
   mongodb:
     image: mongo:9
     ports:
-      - "27017:27017"
+      - "${MONGO_PORT:-27017}:27017"
     volumes:
       - mongo_data:/data/db
     healthcheck:
@@ -14,7 +98,7 @@ services:
   redis:
     image: redis:7.4-alpine
     ports:
-      - "6379:6379"
+      - "${REDIS_PORT:-6379}:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 3s
@@ -28,23 +112,27 @@ services:
     environment:
       APP_ID: time-tracker
       LEDGER_IDS: work_types,verified_days
-      SIGNING_KEY_PATH: /data/keys/time-tracker.pem
-      PUBLIC_KEY_EXPORT_PATH: /data/public-keys/time-tracker.pub.pem
+      SIGNER_BACKEND: ${SIGNER_BACKEND:-azure}
+      KEY_VAULT_URL: ${KEY_VAULT_URL:-https://lowkey.vault.azure.net:8443}
+      KEY_VAULT_KEY_NAME: ${KEY_VAULT_KEY_NAME:-time-tracker-signing}
       ALLOWLIST_PATH: /data/config/allowlist.json
-      CHECKPOINT_DIR: /data/checkpoint-store
+      IDENTITY_ENDPOINT: ${IDENTITY_ENDPOINT:-http://lowkey-vault:8080/metadata/identity/oauth2/token}
+      IDENTITY_HEADER: ${IDENTITY_HEADER:-local-dev-header}
+      SSL_CERT_FILE: /certs/ca-bundle.crt
+      REQUESTS_CA_BUNDLE: /certs/ca-bundle.crt
     volumes:
-      - signing_keys:/data/keys
-      - public_keys:/data/public-keys
       - checkpoint_config:/data/config
-      - ./checkpoints:/data/checkpoint-store
+      - ./.certs:/certs:ro
+    depends_on:
+      lowkey-vault:
+        condition: service_healthy
 
   time-tracker-1:
     build: ./time-tracker
     ports:
       - "8001:8000"
     volumes:
-      - signing_keys:/data/keys
-      - public_keys:/data/public-keys
+      - ./.certs:/certs:ro
     environment:
       MONGO_URI: mongodb://mongodb:27017/
       MONGO_DB: hello_dapr
@@ -53,8 +141,16 @@ services:
       DAPR_HTTP_URL: http://localhost:3500
       DAPR_PUBSUB_NAME: pubsub
       LEDGER_TOPIC: ledger-entries
-      LOCAL_SIGNING_KEY_PATH: /data/keys/time-tracker.pem
-      LOCAL_PUBLIC_KEY_PATH: /data/public-keys/time-tracker.pub.pem
+      SIGNER_BACKEND: ${SIGNER_BACKEND:-azure}
+      KEY_RESOLVER_BACKEND: ${KEY_RESOLVER_BACKEND:-azure}
+      KEY_VAULT_URL: ${KEY_VAULT_URL:-https://lowkey.vault.azure.net:8443}
+      KEY_VAULT_KEY_NAME: ${KEY_VAULT_KEY_NAME:-time-tracker-signing}
+      KEY_VAULT_ALLOWED_HOSTS: ${KEY_VAULT_ALLOWED_HOSTS:-lowkey.vault.azure.net:8443}
+      KEY_VAULT_ALLOWED_KEY_NAMES: ${KEY_VAULT_ALLOWED_KEY_NAMES:-time-tracker-signing}
+      IDENTITY_ENDPOINT: ${IDENTITY_ENDPOINT:-http://lowkey-vault:8080/metadata/identity/oauth2/token}
+      IDENTITY_HEADER: ${IDENTITY_HEADER:-local-dev-header}
+      SSL_CERT_FILE: /certs/ca-bundle.crt
+      REQUESTS_CA_BUNDLE: /certs/ca-bundle.crt
       OUTBOX_RETRY_INTERVAL_SECONDS: "5"
       ATTEST_INTERVAL_SECONDS: "15"
       AUTH_MODE: ${AUTH_MODE:-insecure-headers}
@@ -67,6 +163,8 @@ services:
       mongodb:
         condition: service_healthy
       redis:
+        condition: service_healthy
+      lowkey-vault:
         condition: service_healthy
       init-keys:
         condition: service_completed_successfully
@@ -97,8 +195,7 @@ services:
     ports:
       - "8005:8000"
     volumes:
-      - signing_keys:/data/keys
-      - public_keys:/data/public-keys
+      - ./.certs:/certs:ro
     environment:
       MONGO_URI: mongodb://mongodb:27017/
       MONGO_DB: hello_dapr
@@ -107,8 +204,16 @@ services:
       DAPR_HTTP_URL: http://localhost:3500
       DAPR_PUBSUB_NAME: pubsub
       LEDGER_TOPIC: ledger-entries
-      LOCAL_SIGNING_KEY_PATH: /data/keys/time-tracker.pem
-      LOCAL_PUBLIC_KEY_PATH: /data/public-keys/time-tracker.pub.pem
+      SIGNER_BACKEND: ${SIGNER_BACKEND:-azure}
+      KEY_RESOLVER_BACKEND: ${KEY_RESOLVER_BACKEND:-azure}
+      KEY_VAULT_URL: ${KEY_VAULT_URL:-https://lowkey.vault.azure.net:8443}
+      KEY_VAULT_KEY_NAME: ${KEY_VAULT_KEY_NAME:-time-tracker-signing}
+      KEY_VAULT_ALLOWED_HOSTS: ${KEY_VAULT_ALLOWED_HOSTS:-lowkey.vault.azure.net:8443}
+      KEY_VAULT_ALLOWED_KEY_NAMES: ${KEY_VAULT_ALLOWED_KEY_NAMES:-time-tracker-signing}
+      IDENTITY_ENDPOINT: ${IDENTITY_ENDPOINT:-http://lowkey-vault:8080/metadata/identity/oauth2/token}
+      IDENTITY_HEADER: ${IDENTITY_HEADER:-local-dev-header}
+      SSL_CERT_FILE: /certs/ca-bundle.crt
+      REQUESTS_CA_BUNDLE: /certs/ca-bundle.crt
       OUTBOX_RETRY_INTERVAL_SECONDS: "5"
       ATTEST_INTERVAL_SECONDS: "15"
       AUTH_MODE: ${AUTH_MODE:-insecure-headers}
@@ -121,6 +226,8 @@ services:
       mongodb:
         condition: service_healthy
       redis:
+        condition: service_healthy
+      lowkey-vault:
         condition: service_healthy
       init-keys:
         condition: service_completed_successfully
@@ -151,9 +258,17 @@ services:
     ports:
       - "8004:8000"
     volumes:
-      - public_keys:/data/public-keys:ro
+      - checkpoint_config:/data/config:ro
+      - ./.certs:/certs:ro
     environment:
-      LOCAL_PUBLIC_KEY_PATH: /data/public-keys/time-tracker.pub.pem
+      KEY_RESOLVER_BACKEND: ${KEY_RESOLVER_BACKEND:-azure}
+      KEY_VAULT_ALLOWED_HOSTS: ${KEY_VAULT_ALLOWED_HOSTS:-lowkey.vault.azure.net:8443}
+      KEY_VAULT_ALLOWED_KEY_NAMES: ${KEY_VAULT_ALLOWED_KEY_NAMES:-time-tracker-signing}
+      ALLOWLIST_PATH: /data/config/allowlist.json
+      IDENTITY_ENDPOINT: ${IDENTITY_ENDPOINT:-http://lowkey-vault:8080/metadata/identity/oauth2/token}
+      IDENTITY_HEADER: ${IDENTITY_HEADER:-local-dev-header}
+      SSL_CERT_FILE: /certs/ca-bundle.crt
+      REQUESTS_CA_BUNDLE: /certs/ca-bundle.crt
       EXPECTED_APP_ID: time-tracker
       EXPECTED_LEDGER_ID: work_types
       DAPR_PUBSUB_NAME: pubsub
@@ -161,6 +276,8 @@ services:
     depends_on:
       init-keys:
         condition: service_completed_successfully
+      lowkey-vault:
+        condition: service_healthy
       redis:
         condition: service_healthy
 
@@ -190,7 +307,7 @@ services:
     ports:
       - "8002:8000"
     volumes:
-      - signing_keys:/data/keys:ro
+      - ./.certs:/certs:ro
     environment:
       MONGO_URI: mongodb://mongodb:27017/
       MONGO_DB: hello_dapr
@@ -200,12 +317,20 @@ services:
       DAPR_HTTP_URL: http://localhost:3500
       DAPR_PUBSUB_NAME: pubsub
       DAPR_STATESTORE_NAME: statestore
-      SIGNING_KEY_PATH: /data/keys/time-tracker.pem
+      SIGNER_BACKEND: ${SIGNER_BACKEND:-azure}
+      KEY_VAULT_URL: ${KEY_VAULT_URL:-https://lowkey.vault.azure.net:8443}
+      KEY_VAULT_KEY_NAME: ${KEY_VAULT_KEY_NAME:-time-tracker-signing}
+      IDENTITY_ENDPOINT: ${IDENTITY_ENDPOINT:-http://lowkey-vault:8080/metadata/identity/oauth2/token}
+      IDENTITY_HEADER: ${IDENTITY_HEADER:-local-dev-header}
+      SSL_CERT_FILE: /certs/ca-bundle.crt
+      REQUESTS_CA_BUNDLE: /certs/ca-bundle.crt
       REPLICA_URLS: http://time-tracker-1:8000,http://time-tracker-2:8000
     depends_on:
       mongodb:
         condition: service_healthy
       redis:
+        condition: service_healthy
+      lowkey-vault:
         condition: service_healthy
       init-keys:
         condition: service_completed_successfully
@@ -241,15 +366,22 @@ services:
     ports:
       - "8003:8000"
     volumes:
-      - public_keys:/data/public-keys:ro
       - checkpoint_config:/data/config:ro
-      - ./checkpoints:/data/checkpoint-store
+      - ./.certs:/certs:ro
     environment:
-      CHECKPOINT_STORAGE_BACKEND: file
-      CHECKPOINT_DIR: /data/checkpoint-store
-      KEY_RESOLVER_BACKEND: local
-      LOCAL_PUBLIC_KEY_PATH: /data/public-keys
+      CHECKPOINT_STORAGE_BACKEND: ${CHECKPOINT_STORAGE_BACKEND:-azure}
+      AZURE_STORAGE_CONNECTION_STRING: ${AZURE_STORAGE_CONNECTION_STRING:-DefaultEndpointsProtocol=https;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=https://azurite:10000/devstoreaccount1;}
+      CHECKPOINTS_CONTAINER: ${CHECKPOINTS_CONTAINER:-checkpoints}
+      INCIDENTS_CONTAINER: ${INCIDENTS_CONTAINER:-incidents}
+      RECEIVER_STATE_CONTAINER: ${RECEIVER_STATE_CONTAINER:-receiver-state}
+      KEY_RESOLVER_BACKEND: ${KEY_RESOLVER_BACKEND:-azure}
+      KEY_VAULT_ALLOWED_HOSTS: ${KEY_VAULT_ALLOWED_HOSTS:-lowkey.vault.azure.net:8443}
+      KEY_VAULT_ALLOWED_KEY_NAMES: ${KEY_VAULT_ALLOWED_KEY_NAMES:-time-tracker-signing}
       ALLOWLIST_PATH: /data/config/allowlist.json
+      IDENTITY_ENDPOINT: ${IDENTITY_ENDPOINT:-http://lowkey-vault:8080/metadata/identity/oauth2/token}
+      IDENTITY_HEADER: ${IDENTITY_HEADER:-local-dev-header}
+      SSL_CERT_FILE: /certs/ca-bundle.crt
+      REQUESTS_CA_BUNDLE: /certs/ca-bundle.crt
       DAPR_PUBSUB_NAME: pubsub
       LEDGER_TOPIC: ledger-entries
       APP_API_TOKEN: ${CHECKPOINT_APP_API_TOKEN:-local-dapr-app-token}
@@ -258,7 +390,6 @@ services:
       ATTESTATION_CLOCK_SKEW_SECONDS: "3"
       GAP_TIMEOUT_SECONDS: "10"
       ALLOWLIST_RELOAD_INTERVAL_SECONDS: "2"
-      LOCAL_PUBLIC_KEY_RELOAD_INTERVAL_SECONDS: "2"
     healthcheck:
       test:
         [
@@ -274,6 +405,10 @@ services:
     depends_on:
       init-keys:
         condition: service_completed_successfully
+      azurite:
+        condition: service_healthy
+      lowkey-vault:
+        condition: service_healthy
       redis:
         condition: service_healthy
 
@@ -318,8 +453,42 @@ services:
       - ledger-checkpoint
       - ledger-checkpoint-dapr
 
+  reconcile:
+    build: ./time-tracker
+    profiles: ["tools"]
+    entrypoint: ["python", "-m", "app.reconcile_cli"]
+    environment:
+      MONGO_URI: mongodb://mongodb:27017/
+      MONGO_DB: hello_dapr
+      APP_ID: time-tracker
+      CHECKPOINT_STORAGE_BACKEND: ${CHECKPOINT_STORAGE_BACKEND:-azure}
+      AZURE_STORAGE_CONNECTION_STRING: ${AZURE_STORAGE_CONNECTION_STRING:-DefaultEndpointsProtocol=https;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=https://azurite:10000/devstoreaccount1;}
+      CHECKPOINTS_CONTAINER: ${CHECKPOINTS_CONTAINER:-checkpoints}
+      INCIDENTS_CONTAINER: ${INCIDENTS_CONTAINER:-incidents}
+      RECEIVER_STATE_CONTAINER: ${RECEIVER_STATE_CONTAINER:-receiver-state}
+      SIGNER_BACKEND: ${SIGNER_BACKEND:-azure}
+      KEY_RESOLVER_BACKEND: ${KEY_RESOLVER_BACKEND:-azure}
+      KEY_VAULT_URL: ${KEY_VAULT_URL:-https://lowkey.vault.azure.net:8443}
+      KEY_VAULT_KEY_NAME: ${KEY_VAULT_KEY_NAME:-time-tracker-signing}
+      KEY_VAULT_ALLOWED_HOSTS: ${KEY_VAULT_ALLOWED_HOSTS:-lowkey.vault.azure.net:8443}
+      KEY_VAULT_ALLOWED_KEY_NAMES: ${KEY_VAULT_ALLOWED_KEY_NAMES:-time-tracker-signing}
+      ALLOWLIST_PATH: /data/config/allowlist.json
+      IDENTITY_ENDPOINT: ${IDENTITY_ENDPOINT:-http://lowkey-vault:8080/metadata/identity/oauth2/token}
+      IDENTITY_HEADER: ${IDENTITY_HEADER:-local-dev-header}
+      SSL_CERT_FILE: /certs/ca-bundle.crt
+      REQUESTS_CA_BUNDLE: /certs/ca-bundle.crt
+    volumes:
+      - checkpoint_config:/data/config:ro
+      - ./.certs:/certs:ro
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      azurite:
+        condition: service_healthy
+      lowkey-vault:
+        condition: service_healthy
+
 volumes:
   mongo_data:
-  signing_keys:
-  public_keys:
+  azurite_data:
   checkpoint_config:

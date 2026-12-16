@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import date, datetime, timezone
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 def normalize_midnight_utc(value: Any) -> datetime:
@@ -45,6 +45,8 @@ class WorkTypeInput(BaseModel):
 class WorkType(WorkTypeInput):
     """Typed work-type payload stored in the work_types ledger, including stream key."""
 
+    model_config = ConfigDict(extra="allow")
+
     type: str = Field(..., min_length=1, max_length=128)
 
 
@@ -70,6 +72,8 @@ class TimeBlockInput(BaseModel):
 
 class VerifiedDay(BaseModel):
     """Typed verified-day payload stored in the verified_days ledger."""
+
+    model_config = ConfigDict(extra="allow")
 
     user: str = Field(..., min_length=1, max_length=128)
     date: datetime = Field(default_factory=today_midnight_utc)

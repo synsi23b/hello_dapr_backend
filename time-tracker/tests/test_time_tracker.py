@@ -15,7 +15,7 @@ from dapr_ledger.testing import InMemoryLedgerStorage
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app.init_keys import init_local_keys  # noqa: E402
+from app.init_keys import init_azure_keys, init_local_keys  # noqa: E402
 from app.main import create_app  # noqa: E402
 from app.models import VerifiedDay  # noqa: E402
 
@@ -491,6 +491,69 @@ class TestInitKeysAndTimeTrackerApp(unittest.IsolatedAsyncioTestCase):
                         fake_col.pipelines[0][1],
                         {"$sort": {"stream_key": 1, "payload.date": -1, "version": -1}},
                     )
+
+    async def test_init_azure_keys_creates_ec_key_and_writes_allowlist(self) -> None:
+        from azure.core.exceptions import ResourceNotFoundError
+        from azure.keyvault.keys import KeyCurveName, KeyOperation
+
+        class _FakeKey:
+            def __init__(self, key_id: str) -> None:
+                self.id = key_id
+
+        class _FakeKeyClient:
+            def __init__(self) -> None:
+                self.keys: dict[str, _FakeKey] = {}
+                self.created_curves: list[tuple[str, Any]] = []
+
+            def get_key(self, name: str) -> _FakeKey:
+                if name not in self.keys:
+                    raise ResourceNotFoundError("not found")
+                return self.keys[name]
+
+            def create_ec_key(
+                self, name: str, *, curve: Any, key_operations: Any = None
+            ) -> _FakeKey:
+                self.created_curves.append((name, curve, key_operations))
+                key = _FakeKey(f"https://lowkey.vault.azure.net:8443/keys/{name}/v1")
+                self.keys[name] = key
+                return key
+
+        with tempfile.TemporaryDirectory() as tmp:
+            allowlist_path = Path(tmp) / "config" / "allowlist.json"
+            fake_client = _FakeKeyClient()
+
+            res1 = init_azure_keys(
+                vault_url="https://lowkey.vault.azure.net:8443",
+                key_name="time-tracker-signing",
+                allowlist_path=allowlist_path,
+                key_client=fake_client,
+                retry_attempts=1,
+            )
+            self.assertEqual(res1["backend"], "azure")
+            self.assertEqual(
+                res1["key_id"],
+                "https://lowkey.vault.azure.net:8443/keys/time-tracker-signing/v1",
+            )
+            self.assertEqual(
+                fake_client.created_curves,
+                [("time-tracker-signing", KeyCurveName.p_256, [KeyOperation.sign, KeyOperation.verify])],
+            )
+
+            cfg = AllowlistConfig.model_validate_json(allowlist_path.read_text(encoding="utf-8"))
+            self.assertFalse(cfg.allow_all_local)
+            self.assertEqual(cfg.apps["time-tracker"].ledgers, ["work_types", "verified_days"])
+            self.assertEqual(cfg.apps["time-tracker"].key_ids, [res1["key_id"]])
+
+            # Second run reuses existing key without creating a new version
+            res2 = init_azure_keys(
+                vault_url="https://lowkey.vault.azure.net:8443",
+                key_name="time-tracker-signing",
+                allowlist_path=allowlist_path,
+                key_client=fake_client,
+                retry_attempts=1,
+            )
+            self.assertEqual(res1["key_id"], res2["key_id"])
+            self.assertEqual(len(fake_client.created_curves), 1)
 
 
 if __name__ == "__main__":

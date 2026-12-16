@@ -9,8 +9,10 @@ from typing import Any
 
 import dapr_ledger
 import httpx2
-from dapr_ledger import LocalPemKeyResolver, LocalSigner
+from dapr_ledger import AllowlistPolicy, LocalPemKeyResolver, LocalSigner
 from dapr_ledger.models import (
+    AllowlistConfig,
+    AppAllowlistEntry,
     HeadAttestationData,
     HeadAttestationEvent,
     LedgerEntryAppendedEvent,
@@ -240,6 +242,51 @@ class TestWorktypeMirror(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("fork_detected:v2", reasons_flat)
                     self.assertTrue(any("signature" in r for r in reasons_flat))
                     self.assertTrue(any("key" in r for r in reasons_flat))
+
+    async def test_allowlist_policy_reports_trusted_key_ids_and_rejects_unauthorized_key(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            trusted_signer = LocalSigner(
+                root / "keys" / "trusted.pem",
+                public_key_export_path=root / "public" / "trusted.pub.pem",
+            )
+            untrusted_signer = LocalSigner(
+                root / "keys" / "untrusted.pem",
+                public_key_export_path=root / "public" / "untrusted.pub.pem",
+            )
+            resolver = LocalPemKeyResolver(key_path=root / "public")
+            policy = AllowlistPolicy(
+                AllowlistConfig(
+                    apps={
+                        "time-tracker": AppAllowlistEntry(
+                            ledgers=["work_types"],
+                            key_ids=[trusted_signer.key_id],
+                        )
+                    },
+                    allow_all_local=False,
+                )
+            )
+            app = create_app(key_resolver=resolver, policy=policy)
+
+            async with app.router.lifespan_context(app):
+                transport = httpx2.ASGITransport(app=app)
+                async with httpx2.AsyncClient(transport=transport, base_url="http://mirror") as client:
+                    health = await client.get("/health")
+                    self.assertEqual(health.status_code, 200)
+                    self.assertEqual(health.json()["trusted_key_ids"], [trusted_signer.key_id])
+
+                    bad_ev = await _make_entry_event(
+                        stream_key="ops", version=1, signer=untrusted_signer
+                    )
+                    resp = await client.post(
+                        "/events/ledger-entries",
+                        json=bad_ev.model_dump(mode="json"),
+                    )
+                    self.assertEqual(resp.json(), {"status": "DROP"})
+
+                    rejected = await client.get("/rejected")
+                    self.assertEqual(len(rejected.json()), 1)
+                    self.assertEqual(rejected.json()[0]["reasons"], ["unauthorized_key"])
 
 
 if __name__ == "__main__":
