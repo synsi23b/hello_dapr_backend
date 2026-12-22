@@ -4,6 +4,7 @@ import base64
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -17,8 +18,18 @@ from dapr_ledger import (
     LocalSigner,
 )
 from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry, LedgerEntryAppendedEvent, LedgerEntryData
+from dapr_ledger.storage import deserialize_stored_entry, stored_entry_to_dict
 from dapr_ledger.testing import InMemoryLedgerStorage
-from dapr_ledger.verification import canonical_entry_digest, utc_now_iso
+from dapr_ledger.verification import canonical_entry_digest
+
+
+def _utc_now_iso() -> str:
+    return (
+        datetime.now(timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -48,10 +59,13 @@ class _InMemoryReplaceCollection:
         self._ledger_id = ledger_id
 
     async def replace_one(self, filt: dict[str, Any], replacement: dict[str, Any]) -> None:
-        docs = self._storage._docs.setdefault(self._ledger_id, [])
+        key_map = {"sk": "stream_key", "v": "version"}
+        canon_filt = {key_map.get(k, k): v for k, v in filt.items()}
+        canon_doc = stored_entry_to_dict(deserialize_stored_entry(replacement))
+        docs = self._storage.docs.setdefault(self._ledger_id, [])
         for idx, doc in enumerate(docs):
-            if all(doc.get(k) == v for k, v in filt.items()):
-                docs[idx] = {**replacement, "published": True}
+            if all(doc.get(k) == v for k, v in canon_filt.items()):
+                docs[idx] = canon_doc
                 return
 
 
@@ -117,6 +131,7 @@ class TestReconcileCli(unittest.IsolatedAsyncioTestCase):
                 actor="alice@example.com",
                 notes="v2",
             )
+            await runtime.flush()
             await runtime.close()
 
             # 1. verify-worm passes
@@ -139,7 +154,7 @@ class TestReconcileCli(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([r["classification"] for r in reports], ["in_sync", "in_sync"])
 
             # 3. Simulate tampering on v1 and rollback of v2 in verified_days/alice
-            vd_docs = prod_storage._docs["verified_days"]
+            vd_docs = prod_storage.docs["verified_days"]
             vd_docs[0]["notes"] = "CORRUPTED_BY_CHAOS"
             vd_docs.pop()
 
@@ -207,7 +222,7 @@ class TestReconcileCli(unittest.IsolatedAsyncioTestCase):
                 policy=policy,
             )
             self.assertEqual(rest_dry["restored_versions"], [2])
-            self.assertEqual(len(prod_storage._docs["verified_days"]), 1)
+            self.assertEqual(len(prod_storage.docs["verified_days"]), 1)
 
             rest_real = await restore_cmd(
                 app_id="time-tracker",
@@ -220,7 +235,7 @@ class TestReconcileCli(unittest.IsolatedAsyncioTestCase):
                 policy=policy,
             )
             self.assertEqual(rest_real["restored_versions"], [2])
-            self.assertEqual(len(prod_storage._docs["verified_days"]), 2)
+            self.assertEqual(len(prod_storage.docs["verified_days"]), 2)
 
             # 4. Halt verified_days/alice via signed fork event on receiver, then cutover -> alice-v2
             fork_entry = LedgerEntryData(
@@ -231,7 +246,7 @@ class TestReconcileCli(unittest.IsolatedAsyncioTestCase):
                 version=2,
                 actor="evil@chaos.local",
                 notes="CHAOS_FORK",
-                timestamp=utc_now_iso(),
+                timestamp=_utc_now_iso(),
                 prev_hash=vd_docs[0]["entry_hash"],
                 payload={"user": "alice", "date": "2026-12-15T00:00:00Z", "entries": [["dev", 1, 9, 23]]},
             )

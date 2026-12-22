@@ -16,18 +16,19 @@ from dapr_ledger import (
     LedgerRuntime,
     LocalPemKeyResolver,
     LocalSigner,
-    cutover_stream_epoch,
-    load_worm_checkpoints_for_stream,
-    reconcile_stream,
-    restore_stream_from_worm,
+    Reconciler,
     verify_worm_azure_blob,
     verify_worm_jsonl,
 )
 from dapr_ledger.checkpoint import CheckpointStorage
-from dapr_ledger.models import AllowlistConfig, StoredLedgerEntry
+from dapr_ledger.models import AllowlistConfig
 from dapr_ledger.mongo import MongoLedgerStorage
 from dapr_ledger.signing import KeyResolver, Signer
-from dapr_ledger.storage import LedgerStorage
+from dapr_ledger.storage import (
+    LedgerStorage,
+    checkpoint_to_stored_entry,
+    serialize_stored_entry,
+)
 from dapr_ledger.verification import verify_entry
 
 from app.models import VerifiedDay, WorkType
@@ -114,26 +115,17 @@ async def check_cmd(
             for sk in sorted(prod_keys | worm_keys):
                 targets.append((lid, sk))
 
+    reconciler = Reconciler(
+        app_id=app_id,
+        producer_storage=producer_storage,
+        key_resolver=key_resolver,
+        worm_reader=checkpoint_storage,
+        policy=policy,
+    )
     reports: list[dict[str, Any]] = []
     for lid, sk in targets:
-        records, cursor, halt_incident = await load_worm_checkpoints_for_stream(
-            checkpoint_storage=checkpoint_storage,
-            app_id=app_id,
-            ledger_id=lid,
-            stream_key=sk,
-        )
-        rep = await reconcile_stream(
-            app_id=app_id,
-            ledger_id=lid,
-            stream_key=sk,
-            producer_storage=producer_storage,
-            worm_checkpoints=records,
-            key_resolver=key_resolver,
-            cursor=cursor,
-            halt_incident=halt_incident,
-            policy=policy,
-        )
-        reports.append(rep.model_dump(mode="json"))
+        rec = await reconciler.inspect(lid, sk)
+        reports.append(rec.report.model_dump(mode="json"))
     return reports
 
 
@@ -148,22 +140,15 @@ async def restore_cmd(
     key_resolver: KeyResolver,
     policy: AllowlistPolicy,
 ) -> dict[str, Any]:
-    records, _, _ = await load_worm_checkpoints_for_stream(
-        checkpoint_storage=checkpoint_storage,
+    reconciler = Reconciler(
         app_id=app_id,
-        ledger_id=ledger_id,
-        stream_key=stream_key,
-    )
-    res = await restore_stream_from_worm(
-        ledger_id=ledger_id,
-        stream_key=stream_key,
         producer_storage=producer_storage,
-        worm_checkpoints=records,
         key_resolver=key_resolver,
-        dry_run=dry_run,
-        app_id=app_id,
+        worm_reader=checkpoint_storage,
         policy=policy,
     )
+    rec = await reconciler.inspect(ledger_id, stream_key)
+    res = await rec.restore(dry_run=dry_run)
     return res.model_dump(mode="json")
 
 
@@ -179,25 +164,17 @@ async def repair_tampered_cmd(
     policy: AllowlistPolicy,
     target_collection: Any,
 ) -> dict[str, Any]:
-    records, cursor, halt_incident = await load_worm_checkpoints_for_stream(
-        checkpoint_storage=checkpoint_storage,
+    reconciler = Reconciler(
         app_id=app_id,
-        ledger_id=ledger_id,
-        stream_key=stream_key,
-    )
-    rep = await reconcile_stream(
-        app_id=app_id,
-        ledger_id=ledger_id,
-        stream_key=stream_key,
         producer_storage=producer_storage,
-        worm_checkpoints=records,
         key_resolver=key_resolver,
-        cursor=cursor,
-        halt_incident=halt_incident,
+        worm_reader=checkpoint_storage,
         policy=policy,
     )
+    rec = await reconciler.inspect(ledger_id, stream_key)
+    rep = rec.report
 
-    worm_by_ver = {rec.entry.version: rec for rec in records}
+    worm_by_ver = {cp.entry.version: cp for cp in rec.worm_records}
     corrupted_vers = [
         d.version
         for d in rep.diffs
@@ -224,26 +201,10 @@ async def repair_tampered_cmd(
             continue
         repaired.append(ver)
         if not dry_run:
-            e = cp.entry
-            record = StoredLedgerEntry(
-                app_id=e.app_id,
-                ledger_id=e.ledger_id,
-                ledger_module_version=e.ledger_module_version,
-                stream_key=e.stream_key,
-                version=e.version,
-                actor=e.actor,
-                notes=e.notes,
-                timestamp=e.timestamp,
-                prev_hash=e.prev_hash,
-                payload=dict(e.payload),
-                entry_hash=cp.entry_hash,
-                key_id=cp.key_id,
-                algorithm=cp.algorithm,
-                signature=cp.signature,
-            )
+            record = checkpoint_to_stored_entry(cp)
             await target_collection.replace_one(
-                {"stream_key": stream_key, "version": ver},
-                record.model_dump(mode="json"),
+                {"sk": stream_key, "v": ver},
+                serialize_stored_entry(record),
             )
 
     return {
@@ -271,18 +232,20 @@ async def cutover_cmd(
     policy: AllowlistPolicy,
     publisher: Any = None,
 ) -> dict[str, Any]:
-    records, _, halt_incident = await load_worm_checkpoints_for_stream(
-        checkpoint_storage=checkpoint_storage,
+    reconciler = Reconciler(
         app_id=app_id,
-        ledger_id=ledger_id,
-        stream_key=old_stream_key,
+        producer_storage=producer_storage,
+        key_resolver=key_resolver,
+        worm_reader=checkpoint_storage,
+        policy=policy,
     )
-    if not records:
+    rec = await reconciler.inspect(ledger_id, old_stream_key)
+    if not rec.worm_records:
         raise ValueError(
             f"No WORM checkpoints found for {app_id}/{ledger_id}/{old_stream_key!r}"
         )
 
-    latest_cp = records[-1]
+    latest_cp = rec.worm_records[-1]
     schema, stream_field = _schema_for_ledger(ledger_id)
     extra_payload = dict(latest_cp.entry.payload)
     extra_payload.pop("epoch_cutover", None)
@@ -300,17 +263,12 @@ async def cutover_cmd(
     )
     try:
         ledger = runtime.get_ledger(ledger_id, schema=schema, stream_key=stream_field)
-        res = await cutover_stream_epoch(
+        res = await rec.cutover(
             ledger=ledger,
-            old_stream_key=old_stream_key,
             new_stream_key=new_stream_key,
-            worm_checkpoints=records,
-            key_resolver=key_resolver,
             actor=actor,
             notes=notes,
-            halt_incident=halt_incident,
             extra_payload=extra_payload,
-            policy=policy,
         )
         return res.model_dump(mode="json")
     finally:

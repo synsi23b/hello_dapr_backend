@@ -9,8 +9,9 @@ from typing import Any
 
 import httpx2
 from dapr_ledger import LocalPemKeyResolver, LocalSigner
-from dapr_ledger.models import AllowlistConfig
+from dapr_ledger.models import AllowlistConfig, StoredLedgerEntry
 from dapr_ledger.reference.auth import Authenticator
+from dapr_ledger.storage import serialize_stored_entry
 from dapr_ledger.testing import InMemoryLedgerStorage
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -185,7 +186,7 @@ class TestInitKeysAndTimeTrackerApp(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(ver_days.json()[0]["status"], "valid")
 
                     # Tamper work_types v1 -> verify_all & history detect it
-                    docs = storage._docs["work_types"]
+                    docs = storage.docs["work_types"]
                     saved_v1_notes = docs[0]["notes"]
                     docs[0]["notes"] = "HACKED"
 
@@ -380,7 +381,7 @@ class TestInitKeysAndTimeTrackerApp(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(rows[1]["status"], "valid")
 
                     # Tamper v3 in storage -> condensed view marks 2026-12-14 tampered
-                    storage._docs["verified_days"][2]["notes"] = "TAMPERED_NOTES"
+                    storage.docs["verified_days"][2]["notes"] = "TAMPERED_NOTES"
                     cond_tampered = await client.get("/days/alice/condensed", headers=headers)
                     self.assertEqual(cond_tampered.status_code, 200)
                     by_date = {r["date"][:10]: r for r in cond_tampered.json()}
@@ -407,24 +408,30 @@ class TestInitKeysAndTimeTrackerApp(unittest.IsolatedAsyncioTestCase):
 
             async def aggregate(self, pipeline: list[dict[str, Any]]) -> _FakeAggCursor:
                 self.pipelines.append(pipeline)
-                docs = [dict(d, _id=f"oid-{d['stream_key']}-v{d['version']}") for d in self._storage._docs.get("verified_days", [])]
+                docs = [
+                    {
+                        **serialize_stored_entry(StoredLedgerEntry.model_validate(d)),
+                        "_id": f"oid-{d['stream_key']}-v{d['version']}",
+                    }
+                    for d in self._storage.docs.get("verified_days", [])
+                ]
                 for stage in pipeline:
                     if "$match" in stage:
                         m = stage["$match"]
                         docs = [d for d in docs if all(d.get(k) == v for k, v in m.items())]
-                docs.sort(key=lambda d: (d["stream_key"], d["payload"]["date"], d["version"]), reverse=True)
+                docs.sort(key=lambda d: (d["sk"], d["p"]["date"], d["v"]), reverse=True)
                 grouped: dict[tuple[str, str], dict[str, Any]] = {}
                 for d in docs:
-                    gk = (d["stream_key"], d["payload"]["date"])
+                    gk = (d["sk"], d["p"]["date"])
                     if gk not in grouped:
                         grouped[gk] = {
-                            "_id": {"user": d["stream_key"], "date": d["payload"]["date"]},
+                            "_id": {"user": d["sk"], "date": d["p"]["date"]},
                             "latest": d,
                             "revisions_for_day": 0,
                             "versions": [],
                         }
                     grouped[gk]["revisions_for_day"] += 1
-                    grouped[gk]["versions"].append(d["version"])
+                    grouped[gk]["versions"].append(d["v"])
                 out = list(grouped.values())
                 out.sort(key=lambda g: g["_id"]["date"], reverse=True)
                 out.sort(key=lambda g: g["_id"]["user"])
@@ -486,11 +493,38 @@ class TestInitKeysAndTimeTrackerApp(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(rows[0]["mongo_id"], "oid-alice-v2")
                     self.assertEqual(rows[0]["revisions_for_day"], 2)
                     self.assertEqual(rows[0]["total_hours"], 8)
-                    self.assertEqual(fake_col.pipelines[0][0], {"$match": {"stream_key": "alice"}})
+                    self.assertEqual(fake_col.pipelines[0][0], {"$match": {"sk": "alice"}})
                     self.assertEqual(
                         fake_col.pipelines[0][1],
-                        {"$sort": {"stream_key": 1, "payload.date": -1, "version": -1}},
+                        {"$sort": {"sk": 1, "p.date": -1, "v": -1}},
                     )
+
+    async def test_health_succeeds_with_background_worker_enabled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            signer = LocalSigner(
+                root / "keys" / "time-tracker.pem",
+                public_key_export_path=root / "public" / "time-tracker.pub.pem",
+            )
+            resolver = LocalPemKeyResolver(key_path=root / "public")
+            app = create_app(
+                storage=InMemoryLedgerStorage(),
+                signer=signer,
+                key_resolver=resolver,
+                publisher=RecordingPublisher(),
+                authenticator=Authenticator(mode="insecure-headers"),
+                background_worker=True,
+            )
+            async with app.router.lifespan_context(app):
+                async with httpx2.AsyncClient(
+                    transport=httpx2.ASGITransport(app=app), base_url="http://test"
+                ) as client:
+                    h_resp = await client.get("/health")
+                    self.assertEqual(h_resp.status_code, 200, h_resp.text)
+                    data = h_resp.json()
+                    self.assertEqual(data["status"], "ok")
+                    self.assertIsNotNone(data["worker"])
+                    self.assertNotIn("retried_published", data["worker"])
 
     async def test_init_azure_keys_creates_ec_key_and_writes_allowlist(self) -> None:
         from azure.core.exceptions import ResourceNotFoundError

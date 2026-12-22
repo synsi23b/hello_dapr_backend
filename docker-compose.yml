@@ -357,7 +357,7 @@ services:
       - redis
 
   ledger-checkpoint:
-    image: ghcr.io/synsi23b/dapr-ledger-checkpoint:0.2.0
+    image: ghcr.io/synsi23b/dapr-ledger-checkpoint:0.4.0
     read_only: true
     cap_drop:
       - ALL

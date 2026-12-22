@@ -24,7 +24,7 @@ from dapr_ledger.mongo import MongoLedgerStorage
 from dapr_ledger.publisher import EventPublisher
 from dapr_ledger.reference.auth import AuthenticatedActor, Authenticator, get_current_actor
 from dapr_ledger.signing import KeyResolver, Signer
-from dapr_ledger.storage import LedgerStorage
+from dapr_ledger.storage import LedgerStorage, deserialize_stored_entry, stored_entry_to_dict
 from dapr_ledger.verification import verify_entry
 from fastapi import Depends, FastAPI, HTTPException, Request, status
 
@@ -210,7 +210,7 @@ def create_app(
         if resolved_vd_col is not None:
             with contextlib.suppress(Exception):
                 await resolved_vd_col.create_index(
-                    [("stream_key", 1), ("payload.date", -1), ("version", -1)],
+                    [("sk", 1), ("p.date", -1), ("v", -1)],
                     name="verified_days_condensed_idx",
                 )
 
@@ -354,7 +354,6 @@ def create_app(
             {
                 "running": worker.is_running,
                 "outbox_ticks": worker.stats.outbox_ticks,
-                "retried_published": worker.stats.retried_published,
                 "attest_ticks": worker.stats.attest_ticks,
                 "attestations_published": worker.stats.attestations_published,
                 "errors": worker.stats.errors,
@@ -483,16 +482,16 @@ def create_app(
         if vd_col is not None:
             pipeline: list[dict[str, Any]] = []
             if user is not None:
-                pipeline.append({"$match": {"stream_key": user}})
+                pipeline.append({"$match": {"sk": user}})
             pipeline.extend(
                 [
-                    {"$sort": {"stream_key": 1, "payload.date": -1, "version": -1}},
+                    {"$sort": {"sk": 1, "p.date": -1, "v": -1}},
                     {
                         "$group": {
-                            "_id": {"user": "$stream_key", "date": "$payload.date"},
+                            "_id": {"user": "$sk", "date": "$p.date"},
                             "latest": {"$first": "$$ROOT"},
                             "revisions_for_day": {"$sum": 1},
-                            "versions": {"$push": "$version"},
+                            "versions": {"$push": "$v"},
                         }
                     },
                     {"$sort": {"_id.user": 1, "_id.date": -1}},
@@ -527,8 +526,9 @@ def create_app(
         resolver: KeyResolver = request.app.state.key_resolver
         summaries: list[CondensedDaySummary] = []
         for group in groups:
-            latest = dict(group["latest"])
-            mongo_id = str(latest.pop("_id")) if "_id" in latest else None
+            raw_latest = dict(group["latest"])
+            mongo_id = str(raw_latest.pop("_id")) if "_id" in raw_latest else None
+            latest = stored_entry_to_dict(deserialize_stored_entry(raw_latest))
             payload = latest.get("payload") or {}
             raw_entries = payload.get("entries") or []
             entries = [

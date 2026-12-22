@@ -14,8 +14,13 @@ from dapr_ledger import (
     LocalPemKeyResolver,
     LocalSigner,
 )
-from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry
+from dapr_ledger.models import AllowlistConfig, AppAllowlistEntry, StoredLedgerEntry
 from dapr_ledger.reference.auth import Authenticator
+from dapr_ledger.storage import (
+    deserialize_stored_entry,
+    serialize_stored_entry,
+    stored_entry_to_dict,
+)
 from dapr_ledger.testing import InMemoryCheckpointStorage, InMemoryLedgerStorage
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -66,16 +71,69 @@ class _InMemoryCollection:
         self._storage = storage
         self._ledger_id = ledger_id
 
-    def find(self, filt: dict[str, Any], sort: list[tuple[str, int]] | None = None) -> _Cursor:
-        docs = [
-            d
-            for d in self._storage._docs.get(self._ledger_id, [])
-            if all(d.get(k) == v for k, v in filt.items())
-        ]
+    def _compact_docs(self) -> list[tuple[int, dict[str, Any]]]:
+        out: list[tuple[int, dict[str, Any]]] = []
+        for idx, doc in enumerate(self._storage.docs.get(self._ledger_id, [])):
+            compact = serialize_stored_entry(StoredLedgerEntry.model_validate(doc))
+            out.append((idx, compact))
+        return out
+
+    @staticmethod
+    def _matches(doc: dict[str, Any], filt: dict[str, Any]) -> bool:
+        return all(doc.get(k) == v for k, v in filt.items())
+
+    def find(
+        self,
+        filt: dict[str, Any],
+        sort: list[tuple[str, int]] | None = None,
+        limit: int | None = None,
+    ) -> _Cursor:
+        docs = [d for _, d in self._compact_docs() if self._matches(d, filt)]
         if sort:
             for field, direction in reversed(sort):
                 docs.sort(key=lambda d: d.get(field, 0), reverse=(direction < 0))
+        if limit is not None:
+            docs = docs[:limit]
         return _Cursor(docs)
+
+    async def find_one(
+        self,
+        filt: dict[str, Any],
+        sort: list[tuple[str, int]] | None = None,
+    ) -> dict[str, Any] | None:
+        cursor = self.find(filt, sort=sort, limit=1)
+        docs = await cursor.to_list(length=1)
+        return docs[0] if docs else None
+
+    async def distinct(self, field: str) -> list[Any]:
+        return sorted({d.get(field) for _, d in self._compact_docs() if field in d})
+
+    async def update_one(self, filt: dict[str, Any], update: dict[str, Any]) -> None:
+        raw_docs = self._storage.docs.setdefault(self._ledger_id, [])
+        for idx, compact in self._compact_docs():
+            if self._matches(compact, filt):
+                merged = dict(compact)
+                merged.update(update.get("$set", {}))
+                raw_docs[idx] = stored_entry_to_dict(deserialize_stored_entry(merged))
+                return
+
+    async def delete_one(self, filt: dict[str, Any]) -> None:
+        raw_docs = self._storage.docs.setdefault(self._ledger_id, [])
+        for idx, compact in self._compact_docs():
+            if self._matches(compact, filt):
+                raw_docs.pop(idx)
+                return
+
+    async def insert_one(self, doc: dict[str, Any]) -> None:
+        raw_docs = self._storage.docs.setdefault(self._ledger_id, [])
+        raw_docs.append(stored_entry_to_dict(deserialize_stored_entry(doc)))
+
+    async def replace_one(self, filt: dict[str, Any], replacement: dict[str, Any]) -> None:
+        raw_docs = self._storage.docs.setdefault(self._ledger_id, [])
+        for idx, compact in self._compact_docs():
+            if self._matches(compact, filt):
+                raw_docs[idx] = stored_entry_to_dict(deserialize_stored_entry(replacement))
+                return
 
 
 class _InMemoryState:
@@ -344,6 +402,118 @@ class TestChaosReplicaRaceCoordinator(unittest.IsolatedAsyncioTestCase):
                 finally:
                     await c1.aclose()
                     await c2.aclose()
+
+
+    async def test_compact_mongo_ledger_tamper_rollback_and_revert(self) -> None:
+        create_tt_app = _load_time_tracker_create_app()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            signer = LocalSigner(
+                root / "time-tracker.pem",
+                public_key_export_path=root / "public" / "time-tracker.pub.pem",
+            )
+            resolver = LocalPemKeyResolver(key_path=root / "public")
+            shared_storage = InMemoryLedgerStorage()
+            pub = _NoopPublisher()
+            auth = Authenticator(mode="insecure-headers")
+
+            tt_app = create_tt_app(
+                storage=shared_storage,
+                signer=signer,
+                key_resolver=resolver,
+                publisher=pub,
+                authenticator=auth,
+                instance_id="time-tracker-1",
+                background_worker=False,
+            )
+            chaos_app = create_chaos_app(
+                collections={
+                    "work_types": _InMemoryCollection(shared_storage, "work_types"),
+                    "verified_days": _InMemoryCollection(shared_storage, "verified_days"),
+                },
+                state_client=_InMemoryState(),
+                publisher=pub,
+                signing_key_path=root / "time-tracker.pem",
+                replica_clients={},
+            )
+
+            async with tt_app.router.lifespan_context(tt_app), chaos_app.router.lifespan_context(chaos_app):
+                async with (
+                    httpx2.AsyncClient(
+                        transport=httpx2.ASGITransport(app=tt_app), base_url="http://tt"
+                    ) as tt_client,
+                    httpx2.AsyncClient(
+                        transport=httpx2.ASGITransport(app=chaos_app), base_url="http://chaos"
+                    ) as chaos_client,
+                ):
+                    headers = {"X-Actor": "alice@example.com", "X-Roles": "TimeTracker.Admin"}
+                    w = await tt_client.post(
+                        "/work-types/dev",
+                        headers=headers,
+                        json={"notes": "initial", "value": {"label": "Dev", "color": "#3b82f6"}},
+                    )
+                    self.assertEqual(w.status_code, 201, w.text)
+
+                    # GET /ledger decodes compact MongoDB keys to canonical fields
+                    ldg = await chaos_client.get("/ledger")
+                    self.assertEqual(ldg.status_code, 200, ldg.text)
+                    groups = ldg.json()
+                    self.assertEqual(len(groups), 1)
+                    self.assertEqual(groups[0]["stream_key"], "dev")
+                    entry = groups[0]["entries"][0]
+                    self.assertEqual(entry["version"], 1)
+                    self.assertEqual(entry["notes"], "initial")
+                    self.assertEqual(entry["payload"]["label"], "Dev")
+                    self.assertIsNone(entry["prev_hash"])
+
+                    # tamper-value -> detected by verify -> revert restores valid
+                    tv = await chaos_client.post(
+                        "/chaos/tamper-value",
+                        json={"ledger_id": "work_types", "stream_key": "dev", "version": 1},
+                    )
+                    self.assertEqual(tv.status_code, 200, tv.text)
+                    ver_bad = await tt_client.get("/work-types/verify", headers=headers)
+                    self.assertEqual(ver_bad.json()[0]["status"], "tampered")
+
+                    rev = await chaos_client.post(
+                        "/chaos/revert",
+                        json={"ledger_id": "work_types", "stream_key": "dev", "version": 1},
+                    )
+                    self.assertEqual(rev.status_code, 200, rev.text)
+                    ver_ok = await tt_client.get("/work-types/verify", headers=headers)
+                    self.assertEqual(ver_ok.json()[0]["status"], "valid")
+
+                    # tamper-chain -> detected -> revert
+                    tc = await chaos_client.post(
+                        "/chaos/tamper-chain",
+                        json={"ledger_id": "work_types", "stream_key": "dev", "version": 1},
+                    )
+                    self.assertEqual(tc.status_code, 200, tc.text)
+                    ver_bad2 = await tt_client.get("/work-types/verify", headers=headers)
+                    self.assertEqual(ver_bad2.json()[0]["status"], "tampered")
+                    rev2 = await chaos_client.post(
+                        "/chaos/revert",
+                        json={"ledger_id": "work_types", "stream_key": "dev", "version": 1},
+                    )
+                    self.assertEqual(rev2.status_code, 200, rev2.text)
+
+                    # rollback -> deleted -> revert restores v1
+                    rb = await chaos_client.post(
+                        "/chaos/rollback",
+                        json={"ledger_id": "work_types", "stream_key": "dev", "count": 1},
+                    )
+                    self.assertEqual(rb.status_code, 200, rb.text)
+                    self.assertEqual(rb.json()["deleted_versions"], [1])
+                    self.assertEqual(len(shared_storage.docs.get("work_types", [])), 0)
+
+                    rev3 = await chaos_client.post(
+                        "/chaos/revert",
+                        json={"ledger_id": "work_types", "stream_key": "dev", "version": 1},
+                    )
+                    self.assertEqual(rev3.status_code, 200, rev3.text)
+                    self.assertEqual(len(shared_storage.docs.get("work_types", [])), 1)
+                    ver_ok3 = await tt_client.get("/work-types/verify", headers=headers)
+                    self.assertEqual(ver_ok3.json()[0]["status"], "valid")
 
 
 if __name__ == "__main__":

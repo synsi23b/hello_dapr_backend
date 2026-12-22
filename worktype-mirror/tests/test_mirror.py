@@ -4,6 +4,7 @@ import base64
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -22,8 +23,16 @@ from dapr_ledger.models import (
 from dapr_ledger.verification import (
     canonical_attestation_digest,
     canonical_entry_digest,
-    utc_now_iso,
 )
+
+
+def _utc_now_iso() -> str:
+    return (
+        datetime.now(timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -49,7 +58,7 @@ async def _make_entry_event(
         version=version,
         actor="alice@example.com",
         notes=f"write {stream_key} v{version}",
-        timestamp=utc_now_iso(),
+        timestamp=_utc_now_iso(),
         prev_hash=prev_hash,
         payload=payload if payload is not None else {"type": stream_key, "label": "Dev", "color": "#3b82f6"},
     )
@@ -192,7 +201,7 @@ class TestWorktypeMirror(unittest.IsolatedAsyncioTestCase):
                         app_id="time-tracker",
                         ledger_id="work_types",
                         ledger_module_version=dapr_ledger.__version__,
-                        attested_at=utc_now_iso(),
+                        attested_at=_utc_now_iso(),
                         heads=[StreamHead(stream_key="dev", version=2, entry_hash=e2.entry_hash)],
                     )
                     att_digest = canonical_attestation_digest(att_data)

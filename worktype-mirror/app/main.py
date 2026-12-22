@@ -290,10 +290,10 @@ def create_app(
 
         allowlist_policy: AllowlistPolicy | None = request.app.state.allowlist_policy
         if allowlist_policy is not None:
-            allowed, deny_reason = allowlist_policy.is_authorized(
+            decision = allowlist_policy.is_authorized(
                 event.entry.app_id, event.entry.ledger_id, event.key_id
             )
-            if not allowed:
+            if not decision.allowed:
                 await _record_rejection(
                     request,
                     reasons=["unauthorized_key"],

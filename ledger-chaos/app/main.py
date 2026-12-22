@@ -18,12 +18,22 @@ from dapr_ledger import DaprEventPublisher, LocalSigner
 from dapr_ledger.models import LedgerEntryAppendedEvent, LedgerEntryData
 from dapr_ledger.publisher import EventPublisher
 from dapr_ledger.signing import Signer
-from dapr_ledger.verification import canonical_entry_digest, utc_now_iso
+from dapr_ledger.storage import PublishCursor, deserialize_stored_entry, stored_entry_to_dict
+from dapr_ledger.verification import canonical_entry_digest
 from fastapi import FastAPI, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
 EVENTS_STATE_KEY = "chaos:events:recent"
 SNAPSHOTS_INDEX_KEY = "chaos:snapshots:index"
+
+
+def _utc_now_iso() -> str:
+    return (
+        datetime.now(timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
 
 
 def _snapshot_key(ledger_id: str, stream_key: str, version: int) -> str:
@@ -153,7 +163,7 @@ async def sign_entry_event(
         version=version,
         actor=actor,
         notes=notes,
-        timestamp=utc_now_iso(),
+        timestamp=_utc_now_iso(),
         prev_hash=prev_hash,
         payload=payload,
     )
@@ -364,7 +374,8 @@ def _race_headers(incoming: Request, default_actor: str) -> dict[str, str]:
 def create_app(
     *,
     collections: dict[str, Any] | None = None,
-    outbox_collection: Any = None,
+    heads_collection: Any = None,
+    cursors_collection: Any = None,
     state_client: Any = None,
     publisher: EventPublisher | None = None,
     signing_key_path: Path | None = None,
@@ -382,7 +393,8 @@ def create_app(
             ledger_names = ["work_types", "verified_days"]
 
         resolved_collections = dict(collections) if collections is not None else {}
-        resolved_outbox = outbox_collection
+        resolved_heads = heads_collection
+        resolved_cursors = cursors_collection
         if collections is None:
             from pymongo import AsyncMongoClient
 
@@ -391,8 +403,10 @@ def create_app(
             mongo_client = AsyncMongoClient(mongo_uri)
             db = mongo_client[mongo_db]
             resolved_collections = {name: db[name] for name in ledger_names}
-            if resolved_outbox is None:
-                resolved_outbox = db["dapr_ledger_outbox"]
+            if resolved_heads is None:
+                resolved_heads = db["dapr_ledger_stream_heads"]
+            if resolved_cursors is None:
+                resolved_cursors = db["dapr_ledger_pub_cursors"]
 
         dapr_url = os.getenv("DAPR_HTTP_URL", "http://localhost:3500")
         pubsub_name = os.getenv("DAPR_PUBSUB_NAME", "pubsub")
@@ -437,7 +451,8 @@ def create_app(
 
         app.state.mongo_client = mongo_client
         app.state.collections = resolved_collections
-        app.state.outbox_collection = resolved_outbox
+        app.state.heads_collection = resolved_heads
+        app.state.cursors_collection = resolved_cursors
         app.state.target_app_id = target_app_id
         app.state.target_ledger_ids = list(resolved_collections.keys())
         app.state.ledger_topic = ledger_topic
@@ -623,7 +638,7 @@ def create_app(
 
         out: list[dict[str, Any]] = []
         for ledger_id, col in request.app.state.collections.items():
-            db_keys = await col.distinct("stream_key")
+            db_keys = await col.distinct("sk")
             snap_keys = {
                 s["stream_key"]
                 for s in snapshots
@@ -631,14 +646,13 @@ def create_app(
             }
             all_keys = sorted(set(db_keys) | snap_keys)
             for stream_key in all_keys:
-                docs = await col.find({"stream_key": stream_key}, sort=[("version", 1)]).to_list(
+                docs = await col.find({"sk": stream_key}, sort=[("v", 1)]).to_list(
                     length=None
                 )
                 seen_versions: set[int] = set()
                 entries: list[dict[str, Any]] = []
                 for doc in docs:
-                    clean = dict(doc)
-                    clean.pop("_id", None)
+                    clean = stored_entry_to_dict(deserialize_stored_entry(doc))
                     ver = int(clean.get("version", 0))
                     seen_versions.add(ver)
                     snap_meta = snap_by_key_ver.get((ledger_id, stream_key, ver))
@@ -679,7 +693,7 @@ def create_app(
         col = _get_collection(request, ledger_id)
         state: DaprStateClient = request.app.state.state
 
-        doc = await col.find_one({"stream_key": stream_key, "version": version})
+        doc = await col.find_one({"sk": stream_key, "v": version})
         if doc is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -720,9 +734,10 @@ def create_app(
     @app.post("/chaos/tamper-value")
     async def tamper_value(req: TamperValueRequest, request: Request):
         col = _get_collection(request, req.ledger_id)
-        original = await _ensure_snapshot(
+        raw_original = await _ensure_snapshot(
             request, req.ledger_id, req.stream_key, req.version, kind="mutated"
         )
+        original = stored_entry_to_dict(deserialize_stored_entry(raw_original))
         new_payload = dict(original["payload"])
         if req.ledger_id == "verified_days":
             entries = [list(item) for item in new_payload.get("entries", [["dev", 1, 9, 17]])]
@@ -737,8 +752,8 @@ def create_app(
             new_payload["color"] = req.tampered_color or "#ef4444"
 
         await col.update_one(
-            {"stream_key": req.stream_key, "version": req.version},
-            {"$set": {"payload": new_payload, "notes": req.tampered_notes}},
+            {"sk": req.stream_key, "v": req.version},
+            {"$set": {"p": new_payload, "n": req.tampered_notes}},
         )
         return {
             "action": "tamper-value",
@@ -757,8 +772,8 @@ def create_app(
         )
         corrupted_prev = "corrupted-prev-hash-deadbeef"
         await col.update_one(
-            {"stream_key": req.stream_key, "version": req.version},
-            {"$set": {"prev_hash": corrupted_prev}},
+            {"sk": req.stream_key, "v": req.version},
+            {"$set": {"ph": corrupted_prev}},
         )
         return {
             "action": "tamper-chain",
@@ -772,7 +787,7 @@ def create_app(
     async def rollback_stream(req: RollbackRequest, request: Request):
         col = _get_collection(request, req.ledger_id)
         docs = await col.find(
-            {"stream_key": req.stream_key}, sort=[("version", -1)], limit=req.count
+            {"sk": req.stream_key}, sort=[("v", -1)], limit=req.count
         ).to_list(length=req.count)
         if not docs:
             raise HTTPException(
@@ -783,11 +798,11 @@ def create_app(
         deleted_versions: list[int] = []
         newest_ts: str | None = None
         for doc in docs:
-            ver = int(doc["version"])
+            ver = int(doc["v"])
             if newest_ts is None:
-                newest_ts = str(doc.get("timestamp", ""))
+                newest_ts = str(doc.get("ts", ""))
             await _ensure_snapshot(request, req.ledger_id, req.stream_key, ver, kind="deleted")
-            await col.delete_one({"stream_key": req.stream_key, "version": ver})
+            await col.delete_one({"sk": req.stream_key, "v": ver})
             deleted_versions.append(ver)
 
         deleted_versions.sort()
@@ -819,14 +834,14 @@ def create_app(
         )
 
         if kind == "deleted":
-            existing_doc = await col.find_one({"stream_key": req.stream_key, "version": req.version})
+            existing_doc = await col.find_one({"sk": req.stream_key, "v": req.version})
             if existing_doc is None:
                 await col.insert_one(original)
             else:
-                await col.replace_one({"stream_key": req.stream_key, "version": req.version}, original)
+                await col.replace_one({"sk": req.stream_key, "v": req.version}, original)
         else:
             await col.replace_one(
-                {"stream_key": req.stream_key, "version": req.version},
+                {"sk": req.stream_key, "v": req.version},
                 original,
             )
         await state.delete(snap_key)
@@ -854,12 +869,10 @@ def create_app(
 
     async def _latest_doc(request: Request, ledger_id: str, stream_key: str) -> dict[str, Any] | None:
         col = _get_collection(request, ledger_id)
-        doc = await col.find_one({"stream_key": stream_key}, sort=[("version", -1)])
+        doc = await col.find_one({"sk": stream_key}, sort=[("v", -1)])
         if doc is None:
             return None
-        clean = dict(doc)
-        clean.pop("_id", None)
-        return clean
+        return stored_entry_to_dict(deserialize_stored_entry(doc))
 
     async def _publish_attack(
         request: Request,
@@ -1166,18 +1179,30 @@ def create_app(
                     }
                 )
 
-        db_docs = await col.find({"stream_key": req.stream_key}, sort=[("version", 1)]).to_list(
+        db_docs = await col.find({"sk": req.stream_key}, sort=[("v", 1)]).to_list(
             length=None
         )
-        db_versions = [int(doc["version"]) for doc in db_docs]
+        db_versions = [int(doc["v"]) for doc in db_docs]
         versions_contiguous = db_versions == list(range(1, len(db_versions) + 1))
 
         outbox_remaining: int | None = None
-        if request.app.state.outbox_collection is not None:
-            outbox_docs = await request.app.state.outbox_collection.find(
-                {"ledger_id": req.ledger_id, "stream_key": req.stream_key}
-            ).to_list(length=None)
-            outbox_remaining = len(outbox_docs)
+        if (
+            request.app.state.heads_collection is not None
+            and request.app.state.cursors_collection is not None
+        ):
+            key_filter = {"ledger_id": req.ledger_id, "stream_key": req.stream_key}
+            head_doc = await request.app.state.heads_collection.find_one(key_filter)
+            if head_doc is None:
+                outbox_remaining = 0
+            else:
+                head_ver = int(head_doc.get("head_version", 0))
+                cur_doc = await request.app.state.cursors_collection.find_one(key_filter)
+                pub_cursor = PublishCursor.from_raw(cur_doc)
+                outbox_remaining = sum(
+                    1
+                    for v in range(pub_cursor.published_through + 1, head_ver + 1)
+                    if v not in pub_cursor.extra
+                )
 
         wins_by_instance: dict[str, int] = {}
         conflicts_by_instance: dict[str, int] = {}
