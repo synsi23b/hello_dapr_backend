@@ -129,3 +129,10 @@ checkpoints/*
 
 # Local generated dev TLS certs (cert-init)
 .certs/
+
+# Terraform local state and cache
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!terraform.tfvars.example
