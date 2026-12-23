@@ -129,14 +129,14 @@ class TestWorktypeMirror(unittest.IsolatedAsyncioTestCase):
                         "/events/ledger-entries",
                         json=e1.model_dump(mode="json"),
                     )
-                    self.assertEqual(r_stale.json(), {"status": "SUCCESS", "stale": True})
+                    self.assertEqual(r_stale.json(), {"status": "SUCCESS"})
 
                     # Exact duplicate v2 is idempotent
                     r_dup = await client.post(
                         "/events/ledger-entries",
                         json=e2.model_dump(mode="json"),
                     )
-                    self.assertEqual(r_dup.json(), {"status": "SUCCESS", "duplicate": True})
+                    self.assertEqual(r_dup.json(), {"status": "SUCCESS"})
 
                     # Fork at v2 with valid signature is dropped and recorded
                     e2_fork = await _make_entry_event(
@@ -194,7 +194,7 @@ class TestWorktypeMirror(unittest.IsolatedAsyncioTestCase):
                         "/events/ledger-entries",
                         json=e_day.model_dump(mode="json"),
                     )
-                    self.assertEqual(r_day.json(), {"status": "SUCCESS", "ignored": True})
+                    self.assertEqual(r_day.json(), {"status": "SUCCESS"})
 
                     # head_attestation is ignored
                     att_data = HeadAttestationData(
@@ -218,7 +218,7 @@ class TestWorktypeMirror(unittest.IsolatedAsyncioTestCase):
                         "/events/ledger-entries",
                         json=att_event.model_dump(mode="json"),
                     )
-                    self.assertEqual(r_att.json(), {"status": "SUCCESS", "ignored": True})
+                    self.assertEqual(r_att.json(), {"status": "SUCCESS"})
 
                     # Check last-seen projection: only "dev" v2 ("Engineering"), no "ops" or "alice"
                     wt_list = await client.get("/work-types")
@@ -234,7 +234,6 @@ class TestWorktypeMirror(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(body["stats"]["duplicates"], 1)
                     self.assertEqual(body["stats"]["forks_detected"], 1)
                     self.assertEqual(body["stats"]["rejected"], 4)
-                    self.assertEqual(body["stats"]["ignored_other_events"], 2)
 
                     one = await client.get("/work-types/dev")
                     self.assertEqual(one.status_code, 200)
@@ -247,7 +246,7 @@ class TestWorktypeMirror(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(rejected.status_code, 200)
                     self.assertEqual(len(rejected.json()), 4)
                     reasons_flat = [r for rec in rejected.json() for r in rec["reasons"]]
-                    self.assertIn("unauthorized_app", reasons_flat)
+                    self.assertIn("unauthorized_app_id", reasons_flat)
                     self.assertIn("fork_detected:v2", reasons_flat)
                     self.assertTrue(any("signature" in r for r in reasons_flat))
                     self.assertTrue(any("key" in r for r in reasons_flat))
@@ -295,7 +294,38 @@ class TestWorktypeMirror(unittest.IsolatedAsyncioTestCase):
 
                     rejected = await client.get("/rejected")
                     self.assertEqual(len(rejected.json()), 1)
-                    self.assertEqual(rejected.json()[0]["reasons"], ["unauthorized_key"])
+                    self.assertEqual(rejected.json()[0]["reasons"], ["unauthorized_key_id"])
+
+    async def test_dapr_api_token_blocks_unauthenticated_requests(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tt_pub = root / "public" / "time-tracker.pub.pem"
+            resolver = LocalPemKeyResolver(key_path=tt_pub)
+            app = create_app(
+                key_resolver=resolver,
+                public_key_path=tt_pub,
+                app_api_token="test-secret-token",
+            )
+
+            async with app.router.lifespan_context(app):
+                transport = httpx2.ASGITransport(app=app)
+                async with httpx2.AsyncClient(transport=transport, base_url="http://mirror") as client:
+                    sub_missing = await client.get("/dapr/subscribe")
+                    self.assertEqual(sub_missing.status_code, 401)
+
+                    ev_wrong = await client.post(
+                        "/events/ledger-entries",
+                        json={},
+                        headers={"dapr-api-token": "wrong"},
+                    )
+                    self.assertEqual(ev_wrong.status_code, 401)
+
+                    sub_ok = await client.get(
+                        "/dapr/subscribe",
+                        headers={"dapr-api-token": "test-secret-token"},
+                    )
+                    self.assertEqual(sub_ok.status_code, 200)
+                    self.assertEqual(sub_ok.json()[0]["topic"], "ledger-entries")
 
 
 if __name__ == "__main__":

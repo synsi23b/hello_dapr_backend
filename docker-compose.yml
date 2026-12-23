@@ -273,6 +273,7 @@ services:
       EXPECTED_LEDGER_ID: work_types
       DAPR_PUBSUB_NAME: pubsub
       LEDGER_TOPIC: ledger-entries
+      APP_API_TOKEN: ${WORKTYPE_MIRROR_APP_API_TOKEN:-local-dapr-app-token}
     depends_on:
       init-keys:
         condition: service_completed_successfully
@@ -295,6 +296,8 @@ services:
         "-resources-path",
         "/components",
       ]
+    environment:
+      APP_API_TOKEN: ${WORKTYPE_MIRROR_APP_API_TOKEN:-local-dapr-app-token}
     volumes:
       - ./dapr/components:/components:ro
     network_mode: "service:worktype-mirror"

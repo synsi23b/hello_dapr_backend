@@ -18,3 +18,8 @@ spec:
       value: "4"
     - name: enableDeadLettering
       value: "true"
+scopes:
+  - time-tracker
+  - worktype-mirror
+  - ledger-chaos
+  - ledger-checkpoint

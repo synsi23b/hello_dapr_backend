@@ -50,18 +50,18 @@ variable "entra_client_id" {
   default     = ""
 }
 
-variable "app_api_token" {
-  description = "Optional Dapr app-api-token for checkpoint-receiver. Leave empty + set insecure_dev=true for ACA managed Dapr."
+variable "read_role" {
+  description = "Optional Entra ID app role value required to read checkpoint-receiver audit endpoints (recommended in production)."
   type        = string
   default     = ""
-  sensitive   = true
 }
 
-variable "insecure_dev" {
-  description = "Sets DAPR_LEDGER_INSECURE_DEV=1 on checkpoint-receiver (needed if APP_API_TOKEN is unset for ACA managed Dapr)."
-  type        = bool
-  default     = false
+variable "log_format" {
+  description = "Structured log format for checkpoint-receiver ('json' recommended for Log Analytics / SIEM)."
+  type        = string
+  default     = "json"
 }
+
 
 variable "mongo_uri" {
   description = "MongoDB connection string (e.g. MongoDB Atlas M0 free tier mongodb+srv://...)."

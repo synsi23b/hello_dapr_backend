@@ -12,12 +12,13 @@ from urllib.parse import urlparse
 import dapr_ledger
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
-from dapr_ledger import AllowlistPolicy, LocalPemKeyResolver
+from dapr_ledger import AllowlistPolicy, LedgerSubscriber, LocalPemKeyResolver
+from dapr_ledger.fastapi import DaprPubSubRoute, mount_dapr_pubsub
 from dapr_ledger.models import LedgerEntryAppendedEvent
 from dapr_ledger.signing import KeyResolver, compute_local_key_id
-from dapr_ledger.verification import verify_entry
+from dapr_ledger.subscriber import DeliveryResult, DroppedEvent
 from fastapi import FastAPI, HTTPException, Request, status
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field
 
 MAX_REJECTED_HISTORY = 50
 
@@ -134,8 +135,38 @@ def create_app(
     expected_ledger_id: str | None = None,
     pubsub_name: str | None = None,
     ledger_topic: str | None = None,
+    app_api_token: str | None = None,
 ) -> FastAPI:
     """Create the worktype-mirror FastAPI application."""
+    resolved_pubsub_name = pubsub_name or os.getenv("DAPR_PUBSUB_NAME", "pubsub")
+    resolved_ledger_topic = ledger_topic or os.getenv("LEDGER_TOPIC", "ledger-entries")
+
+    async def _record_rejection(
+        app_state: Any,
+        *,
+        reasons: list[str],
+        app_id: str | None = None,
+        ledger_id: str | None = None,
+        stream_key: str | None = None,
+        version: int | None = None,
+        key_id: str | None = None,
+        event_id: str | None = None,
+    ) -> dict[str, Any]:
+        record = {
+            "received_at": datetime.now(timezone.utc).isoformat(),
+            "reasons": reasons,
+            "app_id": app_id,
+            "ledger_id": ledger_id,
+            "stream_key": stream_key,
+            "version": version,
+            "key_id": key_id,
+            "event_id": event_id,
+        }
+        async with app_state.lock:
+            app_state.stats["rejected"] += 1
+            app_state.rejected.insert(0, record)
+            del app_state.rejected[MAX_REJECTED_HISTORY:]
+        return record
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -165,12 +196,111 @@ def create_app(
         app.state.expected_ledger_id = expected_ledger_id or os.getenv(
             "EXPECTED_LEDGER_ID", "work_types"
         )
-        app.state.pubsub_name = pubsub_name or os.getenv("DAPR_PUBSUB_NAME", "pubsub")
-        app.state.ledger_topic = ledger_topic or os.getenv("LEDGER_TOPIC", "ledger-entries")
+        app.state.pubsub_name = resolved_pubsub_name
+        app.state.ledger_topic = resolved_ledger_topic
+        app.state.app_api_token = app_api_token if app_api_token is not None else os.getenv("APP_API_TOKEN")
         app.state.lock = asyncio.Lock()
         app.state.last_seen = {}
         app.state.rejected = []
         app.state.stats = _new_stats()
+
+        async def _on_entry(event: LedgerEntryAppendedEvent, wt: WorkTypePayload) -> DeliveryResult:
+            if event.entry.app_id != app.state.expected_app_id:
+                await _record_rejection(
+                    app.state,
+                    reasons=["unauthorized_app_id"],
+                    app_id=event.entry.app_id,
+                    ledger_id=event.entry.ledger_id,
+                    stream_key=event.entry.stream_key,
+                    version=event.entry.version,
+                    key_id=event.key_id,
+                    event_id=event.event_id,
+                )
+                return DeliveryResult(action="DROP", detail="unauthorized_app_id")
+
+            if wt.type != event.entry.stream_key:
+                await _record_rejection(
+                    app.state,
+                    reasons=["stream_key_payload_mismatch"],
+                    app_id=event.entry.app_id,
+                    ledger_id=event.entry.ledger_id,
+                    stream_key=event.entry.stream_key,
+                    version=event.entry.version,
+                    key_id=event.key_id,
+                    event_id=event.event_id,
+                )
+                return DeliveryResult(action="DROP", detail="stream_key_payload_mismatch")
+
+            stream_key = event.entry.stream_key
+            now_iso = datetime.now(timezone.utc).isoformat()
+            fork_detected = False
+
+            async with app.state.lock:
+                existing = app.state.last_seen.get(stream_key)
+                if existing is not None:
+                    if event.entry.version < existing["version"]:
+                        app.state.stats["stale"] += 1
+                        return DeliveryResult(action="SUCCESS", detail="stale")
+                    if event.entry.version == existing["version"]:
+                        if existing["entry_hash"] == event.entry_hash:
+                            app.state.stats["duplicates"] += 1
+                            return DeliveryResult(action="SUCCESS", detail="duplicate")
+                        app.state.stats["forks_detected"] += 1
+                        fork_detected = True
+
+                if not fork_detected:
+                    app.state.last_seen[stream_key] = {
+                        "stream_key": stream_key,
+                        "version": event.entry.version,
+                        "entry_hash": event.entry_hash,
+                        "prev_hash": event.entry.prev_hash,
+                        "actor": event.entry.actor,
+                        "notes": event.entry.notes,
+                        "timestamp": event.entry.timestamp,
+                        "key_id": event.key_id,
+                        "algorithm": event.algorithm,
+                        "payload": wt.model_dump(),
+                        "verified": True,
+                        "received_at": now_iso,
+                    }
+                    app.state.stats["accepted"] += 1
+                    return DeliveryResult(action="SUCCESS", detail="accepted")
+
+            await _record_rejection(
+                app.state,
+                reasons=[f"fork_detected:v{event.entry.version}"],
+                app_id=event.entry.app_id,
+                ledger_id=event.entry.ledger_id,
+                stream_key=stream_key,
+                version=event.entry.version,
+                key_id=event.key_id,
+                event_id=event.event_id,
+            )
+            return DeliveryResult(action="DROP", detail=f"fork_detected:v{event.entry.version}")
+
+        async def _on_drop(dropped: DroppedEvent) -> DeliveryResult:
+            ev = dropped.event
+            await _record_rejection(
+                app.state,
+                reasons=[dropped.reason.value],
+                app_id=ev.entry.app_id if ev is not None else None,
+                ledger_id=ev.entry.ledger_id if ev is not None else None,
+                stream_key=ev.entry.stream_key if ev is not None else None,
+                version=ev.entry.version if ev is not None else None,
+                key_id=ev.key_id if ev is not None else None,
+                event_id=dropped.event_id,
+            )
+            return DeliveryResult(action="DROP", detail=dropped.detail)
+
+        app.state.subscriber = LedgerSubscriber(
+            key_resolver=resolved_resolver,
+            on_entry=_on_entry,
+            on_drop=_on_drop,
+            schema=WorkTypePayload,
+            policy=resolved_policy,
+            expected_app_id=None if resolved_policy is not None else app.state.expected_app_id,
+            ledger_id=app.state.expected_ledger_id,
+        )
         try:
             yield
         finally:
@@ -188,32 +318,16 @@ def create_app(
         lifespan=lifespan,
     )
 
-    async def _record_rejection(
-        request: Request,
-        *,
-        reasons: list[str],
-        app_id: str | None = None,
-        ledger_id: str | None = None,
-        stream_key: str | None = None,
-        version: int | None = None,
-        key_id: str | None = None,
-        event_id: str | None = None,
-    ) -> dict[str, Any]:
-        record = {
-            "received_at": datetime.now(timezone.utc).isoformat(),
-            "reasons": reasons,
-            "app_id": app_id,
-            "ledger_id": ledger_id,
-            "stream_key": stream_key,
-            "version": version,
-            "key_id": key_id,
-            "event_id": event_id,
-        }
-        async with request.app.state.lock:
-            request.app.state.stats["rejected"] += 1
-            request.app.state.rejected.insert(0, record)
-            del request.app.state.rejected[MAX_REJECTED_HISTORY:]
-        return record
+    mount_dapr_pubsub(
+        app,
+        DaprPubSubRoute(
+            handler=lambda request: request.app.state.subscriber,
+            pubsub_name=resolved_pubsub_name,
+            topic=resolved_ledger_topic,
+            route="/events/ledger-entries",
+        ),
+        app_api_token=lambda request: request.app.state.app_api_token,
+    )
 
     @app.get("/health")
     async def health(request: Request):
@@ -231,176 +345,6 @@ def create_app(
             "stats": stats,
             "dapr_ledger_version": dapr_ledger.__version__,
         }
-
-    @app.get("/dapr/subscribe")
-    async def dapr_subscribe(request: Request):
-        return [
-            {
-                "pubsubname": request.app.state.pubsub_name,
-                "topic": request.app.state.ledger_topic,
-                "route": "/events/ledger-entries",
-            }
-        ]
-
-    @app.post("/events/ledger-entries")
-    async def on_ledger_entry(request: Request):
-        try:
-            body = await request.json()
-        except Exception:
-            await _record_rejection(request, reasons=["malformed_json"])
-            return {"status": "DROP"}
-
-        payload = body.get("data", body) if isinstance(body, dict) else body
-        if not isinstance(payload, dict):
-            await _record_rejection(request, reasons=["malformed_event"])
-            return {"status": "DROP"}
-
-        if payload.get("event_type") == "head_attestation":
-            async with request.app.state.lock:
-                request.app.state.stats["ignored_other_events"] += 1
-            return {"status": "SUCCESS", "ignored": True}
-
-        try:
-            event = LedgerEntryAppendedEvent.model_validate(payload)
-        except ValidationError:
-            await _record_rejection(
-                request,
-                reasons=["invalid_event_schema"],
-                event_id=payload.get("event_id") if isinstance(payload.get("event_id"), str) else None,
-            )
-            return {"status": "DROP"}
-
-        if event.entry.ledger_id != request.app.state.expected_ledger_id:
-            async with request.app.state.lock:
-                request.app.state.stats["ignored_other_events"] += 1
-            return {"status": "SUCCESS", "ignored": True}
-
-        if event.entry.app_id != request.app.state.expected_app_id:
-            await _record_rejection(
-                request,
-                reasons=["unauthorized_app"],
-                app_id=event.entry.app_id,
-                ledger_id=event.entry.ledger_id,
-                stream_key=event.entry.stream_key,
-                version=event.entry.version,
-                key_id=event.key_id,
-                event_id=event.event_id,
-            )
-            return {"status": "DROP"}
-
-        allowlist_policy: AllowlistPolicy | None = request.app.state.allowlist_policy
-        if allowlist_policy is not None:
-            decision = allowlist_policy.is_authorized(
-                event.entry.app_id, event.entry.ledger_id, event.key_id
-            )
-            if not decision.allowed:
-                await _record_rejection(
-                    request,
-                    reasons=["unauthorized_key"],
-                    app_id=event.entry.app_id,
-                    ledger_id=event.entry.ledger_id,
-                    stream_key=event.entry.stream_key,
-                    version=event.entry.version,
-                    key_id=event.key_id,
-                    event_id=event.event_id,
-                )
-                return {"status": "DROP"}
-
-        ver_result = await verify_entry(
-            event.entry,
-            entry_hash=event.entry_hash,
-            key_id=event.key_id,
-            algorithm=event.algorithm,
-            signature=event.signature,
-            key_resolver=request.app.state.key_resolver,
-        )
-        if not ver_result.is_valid:
-            await _record_rejection(
-                request,
-                reasons=ver_result.tamper_reasons,
-                app_id=event.entry.app_id,
-                ledger_id=event.entry.ledger_id,
-                stream_key=event.entry.stream_key,
-                version=event.entry.version,
-                key_id=event.key_id,
-                event_id=event.event_id,
-            )
-            return {"status": "DROP"}
-
-        try:
-            wt = WorkTypePayload.model_validate(event.entry.payload)
-        except ValidationError:
-            await _record_rejection(
-                request,
-                reasons=["invalid_worktype_payload"],
-                app_id=event.entry.app_id,
-                ledger_id=event.entry.ledger_id,
-                stream_key=event.entry.stream_key,
-                version=event.entry.version,
-                key_id=event.key_id,
-                event_id=event.event_id,
-            )
-            return {"status": "DROP"}
-
-        if wt.type != event.entry.stream_key:
-            await _record_rejection(
-                request,
-                reasons=["stream_key_payload_mismatch"],
-                app_id=event.entry.app_id,
-                ledger_id=event.entry.ledger_id,
-                stream_key=event.entry.stream_key,
-                version=event.entry.version,
-                key_id=event.key_id,
-                event_id=event.event_id,
-            )
-            return {"status": "DROP"}
-
-        stream_key = event.entry.stream_key
-        now_iso = datetime.now(timezone.utc).isoformat()
-        fork_detected = False
-
-        async with request.app.state.lock:
-            existing = request.app.state.last_seen.get(stream_key)
-            if existing is not None:
-                if event.entry.version < existing["version"]:
-                    request.app.state.stats["stale"] += 1
-                    return {"status": "SUCCESS", "stale": True}
-                if event.entry.version == existing["version"]:
-                    if existing["entry_hash"] == event.entry_hash:
-                        request.app.state.stats["duplicates"] += 1
-                        return {"status": "SUCCESS", "duplicate": True}
-                    request.app.state.stats["forks_detected"] += 1
-                    fork_detected = True
-
-            if not fork_detected:
-                request.app.state.last_seen[stream_key] = {
-                    "stream_key": stream_key,
-                    "version": event.entry.version,
-                    "entry_hash": event.entry_hash,
-                    "prev_hash": event.entry.prev_hash,
-                    "actor": event.entry.actor,
-                    "notes": event.entry.notes,
-                    "timestamp": event.entry.timestamp,
-                    "key_id": event.key_id,
-                    "algorithm": event.algorithm,
-                    "payload": wt.model_dump(),
-                    "verified": True,
-                    "received_at": now_iso,
-                }
-                request.app.state.stats["accepted"] += 1
-                return {"status": "SUCCESS"}
-
-        await _record_rejection(
-            request,
-            reasons=[f"fork_detected:v{event.entry.version}"],
-            app_id=event.entry.app_id,
-            ledger_id=event.entry.ledger_id,
-            stream_key=stream_key,
-            version=event.entry.version,
-            key_id=event.key_id,
-            event_id=event.event_id,
-        )
-        return {"status": "DROP"}
 
     @app.get("/work-types")
     async def list_last_seen_work_types(request: Request):

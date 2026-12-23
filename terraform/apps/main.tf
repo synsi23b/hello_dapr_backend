@@ -27,7 +27,7 @@ locals {
 }
 
 # -----------------------------------------------------------------------------
-# Container App: checkpoint-receiver (public HTTPS ingress, Dapr enabled)
+# Container App: checkpoint-receiver (internal HTTPS ingress, Dapr enabled)
 # -----------------------------------------------------------------------------
 resource "azurerm_container_app" "checkpoint_receiver" {
   name                         = "ca-checkpoint-receiver"
@@ -44,14 +44,6 @@ resource "azurerm_container_app" "checkpoint_receiver" {
     ]
   }
 
-  dynamic "secret" {
-    for_each = nonsensitive(var.app_api_token != "") ? [1] : []
-    content {
-      name  = "app-api-token"
-      value = var.app_api_token
-    }
-  }
-
   dapr {
     app_id       = "ledger-checkpoint"
     app_port     = 8000
@@ -59,7 +51,7 @@ resource "azurerm_container_app" "checkpoint_receiver" {
   }
 
   ingress {
-    external_enabled = true
+    external_enabled = false
     target_port      = 8000
     transport        = "auto"
 
@@ -112,6 +104,10 @@ resource "azurerm_container_app" "checkpoint_receiver" {
         value = local.kv_host
       }
       env {
+        name  = "KEY_VAULT_ALLOWED_KEY_NAMES"
+        value = var.key_vault_key_name
+      }
+      env {
         name  = "AUTH_MODE"
         value = var.auth_mode
       }
@@ -124,15 +120,15 @@ resource "azurerm_container_app" "checkpoint_receiver" {
         value = var.entra_client_id
       }
       dynamic "env" {
-        for_each = nonsensitive(var.app_api_token != "") ? [1] : []
+        for_each = var.read_role != "" ? [var.read_role] : []
         content {
-          name        = "APP_API_TOKEN"
-          secret_name = "app-api-token"
+          name  = "READ_ROLE"
+          value = env.value
         }
       }
       env {
-        name  = "DAPR_LEDGER_INSECURE_DEV"
-        value = var.insecure_dev ? "1" : "0"
+        name  = "LOG_FORMAT"
+        value = var.log_format
       }
       env {
         name  = "ALLOWLIST_JSON"
@@ -464,7 +460,7 @@ resource "azurerm_container_app" "ledger_chaos" {
 }
 
 # -----------------------------------------------------------------------------
-# Container App: nginx (public HTTPS ingress, Dapr enabled, ACR pull)
+# Container App: nginx (public HTTPS ingress, no Dapr sidecar)
 # -----------------------------------------------------------------------------
 resource "azurerm_container_app" "nginx" {
   name                         = "ca-nginx"
@@ -475,12 +471,6 @@ resource "azurerm_container_app" "nginx" {
 
   lifecycle {
     ignore_changes = [template[0].container[0].image]
-  }
-
-  dapr {
-    app_id       = "nginx"
-    app_port     = 80
-    app_protocol = "http"
   }
 
   ingress {
@@ -503,6 +493,27 @@ resource "azurerm_container_app" "nginx" {
       image  = "${var.registry_prefix}/nginx:${var.image_tag}"
       cpu    = 0.25
       memory = "0.5Gi"
+
+      env {
+        name  = "NGINX_ENVSUBST_FILTER"
+        value = "_URL$"
+      }
+      env {
+        name  = "TIME_TRACKER_URL"
+        value = "https://${azurerm_container_app.time_tracker.ingress[0].fqdn}"
+      }
+      env {
+        name  = "WORKTYPE_MIRROR_URL"
+        value = "https://${azurerm_container_app.worktype_mirror.ingress[0].fqdn}"
+      }
+      env {
+        name  = "LEDGER_CHAOS_URL"
+        value = "https://${azurerm_container_app.ledger_chaos.ingress[0].fqdn}"
+      }
+      env {
+        name  = "LEDGER_CHECKPOINT_URL"
+        value = "https://${azurerm_container_app.checkpoint_receiver.ingress[0].fqdn}"
+      }
     }
   }
 }
