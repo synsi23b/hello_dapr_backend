@@ -4,5 +4,3 @@ registry_prefix = "ghcr.io/<your-org>"
 image_tag       = "latest"
 mongo_uri       = "mongodb+srv://<user>:<password>@<cluster>.mongodb.net/?retryWrites=true&w=majority"
 mongo_db        = "hello_dapr"
-# Required on ACA managed Dapr when app_api_token is unset:
-insecure_dev    = true

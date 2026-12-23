@@ -1,6 +1,6 @@
-output "checkpoint_receiver_url" {
-  description = "Public HTTPS URL of the checkpoint receiver Container App."
-  value       = "https://${azurerm_container_app.checkpoint_receiver.ingress[0].fqdn}"
+output "checkpoint_receiver_internal_fqdn" {
+  description = "Internal FQDN of the checkpoint receiver Container App."
+  value       = azurerm_container_app.checkpoint_receiver.ingress[0].fqdn
 }
 
 output "nginx_url" {

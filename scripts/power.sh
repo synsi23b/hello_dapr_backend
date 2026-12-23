@@ -2,8 +2,8 @@
 set -euo pipefail
 
 # Stop or start all hello-dapr Azure Container Apps to save cost and block wake-ups.
-#   stop:  sets min_replicas=0 (max_replicas=1, ARM minimum) on all 5 apps and disables external ingress on public apps
-#   start: re-enables external ingress on public apps and restores normal replica bounds
+#   stop:  sets min_replicas=0 (max_replicas=1, ARM minimum) on all 5 apps and disables external ingress on ca-nginx
+#   start: re-enables external ingress on ca-nginx and restores normal replica bounds
 #
 # Usage:
 #   ./scripts/power.sh stop
@@ -31,9 +31,8 @@ SUBSCRIBER_APPS=(
 )
 
 if [[ "$ACTION" == "stop" ]]; then
-  echo "==> Disabling external ingress on public apps"
+  echo "==> Disabling external ingress on ca-nginx"
   az containerapp ingress disable --resource-group "$RG_NAME" --name ca-nginx --output none
-  az containerapp ingress disable --resource-group "$RG_NAME" --name ca-checkpoint-receiver --output none
 
   for app in "${ALL_APPS[@]}"; do
     echo "==> Scaling ${app} to 0/1 replicas"
@@ -62,8 +61,7 @@ else
       --output none
   done
 
-  echo "==> Re-enabling external ingress on public apps"
+  echo "==> Re-enabling external ingress on ca-nginx"
   az containerapp ingress enable --resource-group "$RG_NAME" --name ca-nginx --type external --target-port 80 --transport auto --output none
-  az containerapp ingress enable --resource-group "$RG_NAME" --name ca-checkpoint-receiver --type external --target-port 8000 --transport auto --output none
   echo "==> All Container Apps started."
 fi

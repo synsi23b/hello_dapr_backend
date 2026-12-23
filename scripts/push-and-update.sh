@@ -27,7 +27,10 @@ deploy_one() {
 
   local build_args=()
   if [[ "$svc" == "nginx" ]]; then
-    build_args+=(--build-arg "NGINX_CONF=nginx.aca.conf")
+    build_args+=(
+      --build-arg "NGINX_CONF=nginx.aca.conf"
+      --build-arg "NGINX_DEST=/etc/nginx/templates/default.conf.template"
+    )
   fi
 
   echo "==> Building ${image} (linux/amd64) from ${context}"
