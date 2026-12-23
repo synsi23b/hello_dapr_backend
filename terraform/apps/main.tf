@@ -496,7 +496,23 @@ resource "azurerm_container_app" "nginx" {
 
       env {
         name  = "NGINX_ENVSUBST_FILTER"
-        value = "_URL$"
+        value = "(_URL$|^UI_AUTH_MODE$|^ENTRA_)"
+      }
+      env {
+        name  = "UI_AUTH_MODE"
+        value = var.auth_mode
+      }
+      env {
+        name  = "ENTRA_TENANT_ID"
+        value = data.azurerm_client_config.current.tenant_id
+      }
+      env {
+        name  = "ENTRA_CLIENT_ID"
+        value = var.entra_client_id
+      }
+      env {
+        name  = "ENTRA_SCOPE"
+        value = var.entra_scope != "" ? var.entra_scope : (var.entra_client_id != "" ? "api://${var.entra_client_id}/access_as_user" : "")
       }
       env {
         name  = "TIME_TRACKER_URL"

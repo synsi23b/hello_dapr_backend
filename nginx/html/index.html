@@ -113,13 +113,88 @@
       border: 1px solid var(--border);
     }
     label { font-size: 12px; color: var(--muted); display: flex; flex-direction: column; gap: 4px; }
-    input, select {
+    input, select, textarea {
       background: var(--bg);
       color: var(--text);
       border: 1px solid var(--border);
       border-radius: 5px;
       padding: 6px 8px;
       font-size: 13px;
+    }
+    textarea {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      resize: vertical;
+      width: 100%;
+    }
+    .auth-tabs {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .auth-tab {
+      background: var(--panel-2);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .auth-tab.active {
+      background: rgba(56, 189, 248, 0.16);
+      color: var(--accent);
+      border-color: var(--accent);
+    }
+    .auth-status-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+    .auth-meta {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-size: 13px;
+    }
+    .role-badge {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      background: rgba(167, 139, 250, 0.18);
+      color: var(--purple);
+      border: 1px solid rgba(167, 139, 250, 0.35);
+    }
+    .redirect-row {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+    .redirect-row input {
+      flex: 1;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+    }
+    .jwt-preview {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      font-size: 12px;
+    }
+    .jwt-preview.expired {
+      border-color: var(--tampered);
+      background: rgba(239, 68, 68, 0.08);
     }
     button {
       background: var(--accent);
@@ -254,20 +329,114 @@
       <div class="sub">2× <code>time-tracker</code> Replicas (<code>work_types</code> + <code>verified_days</code>) &bull; Public-Key <code>worktype-mirror</code> &bull; Bind-Mounted WORM Checkpointer (<code>./checkpoints</code>)</div>
     </div>
     <div class="links">
+      <span id="headerAuthBadge" class="badge unverified">AUTH: INIT...</span>
       <label style="flex-direction:row;align-items:center;gap:6px;color:var(--text);cursor:pointer">
         <input id="autoRefresh" type="checkbox" checked onchange="toggleAutoRefresh()" />
         Auto-refresh (2.5s)
       </label>
       <button class="ghost" onclick="refreshAll()">Refresh Now</button>
-      <a href="http://localhost:8001/docs" target="_blank">time-tracker-1</a>
-      <a href="http://localhost:8005/docs" target="_blank">time-tracker-2</a>
-      <a href="http://localhost:8004/docs" target="_blank">worktype-mirror</a>
-      <a href="http://localhost:8002/docs" target="_blank">ledger-chaos</a>
-      <a href="http://localhost:8003/docs" target="_blank">checkpointer</a>
+      <span id="localDocsLinks" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <a href="http://localhost:8001/docs" target="_blank">time-tracker-1</a>
+        <a href="http://localhost:8005/docs" target="_blank">time-tracker-2</a>
+        <a href="http://localhost:8004/docs" target="_blank">worktype-mirror</a>
+        <a href="http://localhost:8002/docs" target="_blank">ledger-chaos</a>
+        <a href="http://localhost:8003/docs" target="_blank">checkpointer</a>
+      </span>
     </div>
   </header>
 
   <main class="container">
+    <!-- AUTHENTICATION PANEL -->
+    <section class="panel" id="authSection">
+      <div class="panel-head">
+        <h2>
+          <span>Authentication</span>
+          <span id="authServerModeBadge" class="badge unverified">SERVER: ...</span>
+        </h2>
+        <div class="auth-tabs">
+          <button type="button" class="auth-tab" id="tabEntra" onclick="switchAuthMode('entra')">Entra ID</button>
+          <button type="button" class="auth-tab" id="tabJwt" onclick="switchAuthMode('jwt')">Bearer JWT</button>
+          <button type="button" class="auth-tab" id="tabDevHeaders" onclick="switchAuthMode('dev-headers')">Dev Headers</button>
+        </div>
+      </div>
+
+      <!-- ENTRA ID TAB -->
+      <div id="authPaneEntra" style="display:none;flex-direction:column;gap:10px">
+        <div class="auth-status-row">
+          <div class="auth-meta" id="entraStatusInfo">
+            <span class="badge unverified">SIGNED OUT</span>
+            <span class="sub">Sign in with Microsoft Entra ID (OAuth2 Authorization Code + PKCE).</span>
+          </div>
+          <div class="actions" style="margin-top:0">
+            <button type="button" id="btnEntraSignIn" onclick="startEntraLogin()">Sign in with Microsoft</button>
+            <button type="button" class="ghost" id="btnEntraRefresh" onclick="refreshEntraToken()" disabled>Refresh Token</button>
+            <button type="button" class="ghost" id="btnEntraCopy" onclick="copyEntraAccessToken()" style="display:none">Copy Access Token</button>
+            <button type="button" class="danger" id="btnEntraSignOut" onclick="signOutEntra()" style="display:none">Sign Out</button>
+          </div>
+        </div>
+
+        <details id="entraConfigDetails">
+          <summary>Entra ID OAuth2 (PKCE) settings</summary>
+          <div class="grid-form" style="margin-top:8px">
+            <label>Tenant ID
+              <input id="entraTenantId" placeholder="00000000-0000-0000-0000-000000000000" oninput="saveEntraConfigOverride()" />
+            </label>
+            <label>Client ID
+              <input id="entraClientId" placeholder="00000000-0000-0000-0000-000000000000" oninput="saveEntraConfigOverride()" />
+            </label>
+            <label style="grid-column:1 / -1">API Scope
+              <input id="entraScope" placeholder="api://<client-id>/access_as_user" oninput="saveEntraConfigOverride()" />
+            </label>
+            <div style="grid-column:1 / -1">
+              <label>SPA Redirect URI (read-only)
+                <div class="redirect-row">
+                  <input id="entraRedirectUri" readonly />
+                  <button type="button" class="ghost" onclick="copyRedirectUri()">Copy</button>
+                </div>
+              </label>
+              <div class="sub" style="margin-top:4px">
+                Register this exact URI under <strong>Authentication &rarr; Single-page application (SPA)</strong> in your Entra App Registration, and set <code>accessTokenAcceptedVersion: 2</code> in the manifest.
+              </div>
+            </div>
+            <div style="grid-column:1 / -1;display:flex;justify-content:flex-end;gap:8px;align-items:center">
+              <span class="sub" id="entraConfigSourceLabel"></span>
+              <button type="button" class="ghost" onclick="resetEntraConfigOverrides()">Reset to server defaults</button>
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <!-- BEARER JWT TAB -->
+      <div id="authPaneJwt" style="display:none;flex-direction:column;gap:10px">
+        <div class="sub">
+          Paste a Bearer JWT from <code>scripts/dev-token.py</code> (<code>AUTH_MODE=local</code>) or <code>az account get-access-token</code> (<code>AUTH_MODE=entra</code>). Stored in <code>sessionStorage</code> only.
+        </div>
+        <textarea id="jwtInput" rows="3" placeholder="eyJhbGciOi... (leading 'Bearer ' prefix is stripped automatically)"></textarea>
+        <div class="actions" style="margin-top:0">
+          <button type="button" onclick="applyManualJwt()">Apply Token</button>
+          <button type="button" class="ghost" onclick="clearManualJwt()">Clear</button>
+        </div>
+        <div id="jwtPreviewBox" class="jwt-preview" style="display:none"></div>
+      </div>
+
+      <!-- DEV HEADERS TAB -->
+      <div id="authPaneDevHeaders" style="display:none;flex-direction:column;gap:10px">
+        <div id="devHeadersWarning" class="banner warn" style="display:none">
+          The server reports <code>authMode = entra</code>. <code>nginx.aca.conf</code> strips <code>X-MS-CLIENT-PRINCIPAL</code>, so Dev Headers will be rejected with 401 on Azure — use <strong>Entra ID</strong> or <strong>Bearer JWT</strong> instead.
+        </div>
+        <div class="grid-form">
+          <label>Actor (Easy Auth header)
+            <input id="fActor" value="alice@example.com" oninput="saveIdentity()" />
+          </label>
+          <label>Roles (comma-separated)
+            <input id="fRoles" value="TimeTracker.Admin" oninput="saveIdentity()" />
+          </label>
+        </div>
+      </div>
+
+      <div id="authFeedback" class="banner" style="display:none"></div>
+    </section>
+
     <!-- TOP HERO: CHECKPOINTER WITNESS STATE DASHBOARD -->
     <section class="panel" id="witnessSection">
       <div class="panel-head">
@@ -309,7 +478,7 @@
           <span id="mirrorKeyBadge" class="badge unverified">LOADING KEY...</span>
         </h2>
         <div class="actions" style="margin-top:0">
-          <button class="ghost" onclick="resetMirror()">Reset Mirror Memory</button>
+          <button class="ghost" id="btnResetMirror" onclick="resetMirror()">Reset Mirror Memory</button>
         </div>
       </div>
 
@@ -348,15 +517,6 @@
             <button class="warn" onclick="verifyAllLedgers()">Re-verify All</button>
             <button class="purple" onclick="attestAllHeads()">Attest All Heads</button>
           </div>
-        </div>
-
-        <div class="grid-form">
-          <label>Actor (Easy Auth header)
-            <input id="fActor" value="alice@example.com" oninput="saveIdentity()" />
-          </label>
-          <label>Roles (comma-separated)
-            <input id="fRoles" value="TimeTracker.Admin" oninput="saveIdentity()" />
-          </label>
         </div>
 
         <!-- WORK TYPE FORM -->
@@ -414,10 +574,13 @@
       </section>
 
       <!-- RIGHT PANE: ledger-chaos -->
-      <section class="panel">
+      <section class="panel" id="chaosSection">
         <div class="panel-head">
           <h2>ledger-chaos (Replica Race, Protocol Attacks &amp; DB Tampering)</h2>
           <button class="danger" id="btnChaosSuite" onclick="unleashChaosSuite()">Unleash Chaos Suite</button>
+        </div>
+        <div id="chaosDisabledBanner" class="banner warn" style="display:none">
+          Chaos routes (<code>/api/chaos/*</code>) are disabled at the ACA edge (<code>nginx.aca.conf</code> returns 404). Chaos polling and controls are paused in this deployment.
         </div>
 
         <!-- REPLICA RACE COORDINATOR -->
@@ -498,6 +661,26 @@
     actorInput.value = localStorage.getItem("hello_dapr_actor") || "alice@example.com";
     rolesInput.value = localStorage.getItem("hello_dapr_roles") || "TimeTracker.Admin";
 
+    const DEFAULT_SERVER_CONFIG = {
+      authMode: "insecure-headers",
+      entraTenantId: "",
+      entraClientId: "",
+      entraScope: "",
+      chaosEnabled: true
+    };
+    const STORAGE_KEYS = {
+      authMode: "hello_dapr_ui_auth_mode",
+      manualJwt: "hello_dapr_manual_jwt",
+      entraPkce: "hello_dapr_entra_pkce",
+      entraTokens: "hello_dapr_entra_tokens",
+      entraOverride: "hello_dapr_entra_config_override"
+    };
+
+    let serverConfig = { ...DEFAULT_SERVER_CONFIG };
+    let currentAuthMode = "dev-headers";
+    let manualJwt = sessionStorage.getItem(STORAGE_KEYS.manualJwt) || "";
+    let entraTokens = loadEntraTokens();
+    let refreshInFlight = null;
     let selectedCheckpoint = null;
     let pollTimer = null;
 
@@ -510,12 +693,510 @@
         .replace(/'/g, "&#39;");
     }
 
+    function base64UrlEncode(bytes) {
+      let binary = "";
+      for (let i = 0; i < bytes.length; i++) {
+        binary += String.fromCharCode(bytes[i]);
+      }
+      return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    }
+
+    function decodeJwtPayload(token) {
+      if (!token || typeof token !== "string") return null;
+      const parts = token.split(".");
+      if (parts.length < 2) return null;
+      try {
+        const b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+        const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
+        const binary = atob(padded);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+        const json = new TextDecoder().decode(bytes);
+        return JSON.parse(json);
+      } catch {
+        return null;
+      }
+    }
+
+    function extractActorFromClaims(claims) {
+      if (!claims || typeof claims !== "object") return "unknown";
+      return claims.preferred_username || claims.upn || claims.email || claims.name || claims.sub || "unknown";
+    }
+
+    function extractRolesFromClaims(claims) {
+      if (!claims || typeof claims !== "object") return [];
+      const raw = claims.roles ?? claims.role;
+      if (Array.isArray(raw)) return raw.filter(Boolean).map(String);
+      if (typeof raw === "string") return raw.split(/[\s,]+/).filter(Boolean);
+      return [];
+    }
+
+    function formatRemaining(expSeconds) {
+      if (!expSeconds) return "no exp";
+      const diff = Math.floor(expSeconds - Date.now() / 1000);
+      if (diff <= 0) return `expired ${Math.abs(diff)}s ago`;
+      if (diff < 60) return `${diff}s left`;
+      const mins = Math.floor(diff / 60);
+      if (mins < 60) return `${mins}m ${diff % 60}s left`;
+      const hrs = Math.floor(mins / 60);
+      return `${hrs}h ${mins % 60}m left`;
+    }
+
+    function getRedirectUri() {
+      return window.location.origin + window.location.pathname;
+    }
+
+    function loadEntraTokens() {
+      try {
+        const raw = sessionStorage.getItem(STORAGE_KEYS.entraTokens);
+        return raw ? JSON.parse(raw) : null;
+      } catch {
+        return null;
+      }
+    }
+
+    function saveEntraTokens(tokens) {
+      entraTokens = tokens;
+      if (tokens) {
+        sessionStorage.setItem(STORAGE_KEYS.entraTokens, JSON.stringify(tokens));
+      } else {
+        sessionStorage.removeItem(STORAGE_KEYS.entraTokens);
+      }
+    }
+
+    function getEntraOverride() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEYS.entraOverride);
+        return raw ? JSON.parse(raw) : null;
+      } catch {
+        return null;
+      }
+    }
+
+    function populateEntraConfigInputs() {
+      const ov = getEntraOverride();
+      const tenantId = (ov?.tenantId ?? serverConfig.entraTenantId) || "";
+      const clientId = (ov?.clientId ?? serverConfig.entraClientId) || "";
+      const defaultScope = clientId ? `api://${clientId}/access_as_user` : "";
+      const scope = (ov?.scope ?? serverConfig.entraScope) || defaultScope;
+
+      document.getElementById("entraTenantId").value = tenantId;
+      document.getElementById("entraClientId").value = clientId;
+      document.getElementById("entraScope").value = scope;
+      document.getElementById("entraRedirectUri").value = getRedirectUri();
+      document.getElementById("entraConfigSourceLabel").textContent = ov
+        ? "Using local browser overrides"
+        : "Loaded from /config.json";
+    }
+
+    function saveEntraConfigOverride() {
+      const ov = {
+        tenantId: document.getElementById("entraTenantId").value.trim(),
+        clientId: document.getElementById("entraClientId").value.trim(),
+        scope: document.getElementById("entraScope").value.trim()
+      };
+      localStorage.setItem(STORAGE_KEYS.entraOverride, JSON.stringify(ov));
+      document.getElementById("entraConfigSourceLabel").textContent = "Using local browser overrides";
+    }
+
+    function resetEntraConfigOverrides() {
+      localStorage.removeItem(STORAGE_KEYS.entraOverride);
+      populateEntraConfigInputs();
+      setBanner("authFeedback", "ok", "Entra ID settings reset to server <code>/config.json</code> defaults.");
+    }
+
+    async function copyRedirectUri() {
+      try {
+        await navigator.clipboard.writeText(getRedirectUri());
+        setBanner("authFeedback", "ok", "Copied SPA Redirect URI to clipboard.");
+      } catch (err) {
+        setBanner("authFeedback", "warn", `Could not copy automatically: ${esc(err.message)}`);
+      }
+    }
+
+    async function copyEntraAccessToken() {
+      if (!entraTokens?.accessToken) return;
+      try {
+        await navigator.clipboard.writeText(entraTokens.accessToken);
+        setBanner("authFeedback", "ok", "Copied Entra access token to clipboard.");
+      } catch (err) {
+        setBanner("authFeedback", "warn", `Could not copy automatically: ${esc(err.message)}`);
+      }
+    }
+
+    function generateCodeVerifier() {
+      const bytes = new Uint8Array(32);
+      crypto.getRandomValues(bytes);
+      return base64UrlEncode(bytes);
+    }
+
+    async function generateCodeChallenge(verifier) {
+      const data = new TextEncoder().encode(verifier);
+      const digest = await crypto.subtle.digest("SHA-256", data);
+      return base64UrlEncode(new Uint8Array(digest));
+    }
+
+    async function startEntraLogin() {
+      setBanner("authFeedback", "", "");
+      if (!window.crypto || !window.crypto.subtle) {
+        setBanner("authFeedback", "err", "Web Crypto (<code>crypto.subtle</code>) is unavailable. Entra ID PKCE login requires HTTPS or <code>localhost</code>.");
+        return;
+      }
+      const tenantId = document.getElementById("entraTenantId").value.trim();
+      const clientId = document.getElementById("entraClientId").value.trim();
+      let scope = document.getElementById("entraScope").value.trim();
+      if (!scope && clientId) {
+        scope = `api://${clientId}/access_as_user`;
+        document.getElementById("entraScope").value = scope;
+      }
+      if (!tenantId || !clientId || !scope) {
+        document.getElementById("entraConfigDetails").open = true;
+        setBanner("authFeedback", "err", "Tenant ID, Client ID, and API Scope are required for Entra ID sign-in.");
+        return;
+      }
+      const stateBytes = new Uint8Array(16);
+      crypto.getRandomValues(stateBytes);
+      const state = base64UrlEncode(stateBytes);
+      const codeVerifier = generateCodeVerifier();
+      const codeChallenge = await generateCodeChallenge(codeVerifier);
+      const redirectUri = getRedirectUri();
+
+      sessionStorage.setItem(STORAGE_KEYS.entraPkce, JSON.stringify({
+        state,
+        codeVerifier,
+        tenantId,
+        clientId,
+        scope,
+        redirectUri
+      }));
+
+      const params = new URLSearchParams({
+        client_id: clientId,
+        response_type: "code",
+        redirect_uri: redirectUri,
+        response_mode: "query",
+        scope: `openid profile offline_access ${scope}`,
+        state,
+        code_challenge: codeChallenge,
+        code_challenge_method: "S256",
+        prompt: "select_account"
+      });
+      window.location.assign(`https://login.microsoftonline.com/${encodeURIComponent(tenantId)}/oauth2/v2.0/authorize?${params.toString()}`);
+    }
+
+    async function handleEntraRedirectCallback() {
+      const params = new URLSearchParams(window.location.search);
+      const err = params.get("error");
+      const errDesc = params.get("error_description");
+      const code = params.get("code");
+      const state = params.get("state");
+      if (!err && !code) return false;
+
+      history.replaceState({}, "", window.location.pathname);
+
+      if (err) {
+        sessionStorage.removeItem(STORAGE_KEYS.entraPkce);
+        setBanner("authFeedback", "err", `Entra ID sign-in error: <strong>${esc(err)}</strong>${errDesc ? ` — ${esc(errDesc)}` : ""}`);
+        return false;
+      }
+
+      const rawPkce = sessionStorage.getItem(STORAGE_KEYS.entraPkce);
+      sessionStorage.removeItem(STORAGE_KEYS.entraPkce);
+      if (!rawPkce) {
+        setBanner("authFeedback", "err", "Missing PKCE session state for Entra callback. Please try signing in again.");
+        return false;
+      }
+
+      let pkce;
+      try {
+        pkce = JSON.parse(rawPkce);
+      } catch {
+        setBanner("authFeedback", "err", "Invalid PKCE session state. Please try signing in again.");
+        return false;
+      }
+
+      if (!state || state !== pkce.state) {
+        setBanner("authFeedback", "err", "OAuth2 state mismatch on Entra callback. Possible CSRF or stale redirect.");
+        return false;
+      }
+
+      try {
+        const body = new URLSearchParams({
+          client_id: pkce.clientId,
+          grant_type: "authorization_code",
+          code,
+          redirect_uri: pkce.redirectUri,
+          code_verifier: pkce.codeVerifier,
+          scope: `openid profile offline_access ${pkce.scope}`
+        });
+        const resp = await fetch(
+          `https://login.microsoftonline.com/${encodeURIComponent(pkce.tenantId)}/oauth2/v2.0/token`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body
+          }
+        );
+        const data = await resp.json();
+        if (!resp.ok || !data.access_token) {
+          throw new Error(data.error_description || data.error || resp.statusText);
+        }
+        const expiresIn = Number(data.expires_in) || 3600;
+        const claims = decodeJwtPayload(data.access_token);
+        const expiresAt = claims?.exp ? claims.exp * 1000 : Date.now() + expiresIn * 1000;
+        saveEntraTokens({
+          accessToken: data.access_token,
+          refreshToken: data.refresh_token || null,
+          expiresAt,
+          tenantId: pkce.tenantId,
+          clientId: pkce.clientId,
+          scope: pkce.scope
+        });
+        setBanner("authFeedback", "ok", `Signed in as <strong>${esc(extractActorFromClaims(claims))}</strong> via Microsoft Entra ID.`);
+        return true;
+      } catch (exchangeErr) {
+        saveEntraTokens(null);
+        setBanner("authFeedback", "err", `Entra ID token exchange failed: ${esc(exchangeErr.message)}`);
+        return false;
+      }
+    }
+
+    async function refreshEntraToken() {
+      if (!entraTokens?.refreshToken) return false;
+      if (refreshInFlight) return refreshInFlight;
+
+      refreshInFlight = (async () => {
+        try {
+          const body = new URLSearchParams({
+            client_id: entraTokens.clientId,
+            grant_type: "refresh_token",
+            refresh_token: entraTokens.refreshToken,
+            scope: `openid profile offline_access ${entraTokens.scope}`
+          });
+          const resp = await fetch(
+            `https://login.microsoftonline.com/${encodeURIComponent(entraTokens.tenantId)}/oauth2/v2.0/token`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/x-www-form-urlencoded" },
+              body
+            }
+          );
+          const data = await resp.json();
+          if (!resp.ok || !data.access_token) {
+            throw new Error(data.error_description || data.error || resp.statusText);
+          }
+          const expiresIn = Number(data.expires_in) || 3600;
+          const claims = decodeJwtPayload(data.access_token);
+          const expiresAt = claims?.exp ? claims.exp * 1000 : Date.now() + expiresIn * 1000;
+          saveEntraTokens({
+            ...entraTokens,
+            accessToken: data.access_token,
+            refreshToken: data.refresh_token || entraTokens.refreshToken,
+            expiresAt
+          });
+          renderAuthUI();
+          return true;
+        } catch (err) {
+          saveEntraTokens(null);
+          renderAuthUI();
+          setBanner("authFeedback", "warn", `Session expired — sign in again (${esc(err.message)}).`);
+          return false;
+        } finally {
+          refreshInFlight = null;
+        }
+      })();
+
+      return refreshInFlight;
+    }
+
+    async function ensureFreshEntraToken() {
+      if (currentAuthMode !== "entra" || !entraTokens?.accessToken) return;
+      const remainingMs = (entraTokens.expiresAt || 0) - Date.now();
+      if (remainingMs < 120000) {
+        if (entraTokens.refreshToken) {
+          await refreshEntraToken();
+        } else if (remainingMs <= 0) {
+          saveEntraTokens(null);
+          renderAuthUI();
+          setBanner("authFeedback", "warn", "Session expired — sign in again.");
+        }
+      }
+    }
+
+    function signOutEntra() {
+      saveEntraTokens(null);
+      renderAuthUI();
+      setBanner("authFeedback", "ok", "Signed out locally (tokens cleared from sessionStorage).");
+      refreshAll();
+    }
+
+    function applyManualJwt() {
+      const raw = document.getElementById("jwtInput").value.trim().replace(/^Bearer\s+/i, "").trim();
+      manualJwt = raw;
+      document.getElementById("jwtInput").value = raw;
+      if (raw) {
+        sessionStorage.setItem(STORAGE_KEYS.manualJwt, raw);
+        setBanner("authFeedback", "ok", "Applied manual Bearer JWT (stored in sessionStorage).");
+      } else {
+        sessionStorage.removeItem(STORAGE_KEYS.manualJwt);
+        setBanner("authFeedback", "", "");
+      }
+      renderAuthUI();
+      refreshAll();
+    }
+
+    function clearManualJwt() {
+      manualJwt = "";
+      document.getElementById("jwtInput").value = "";
+      sessionStorage.removeItem(STORAGE_KEYS.manualJwt);
+      setBanner("authFeedback", "", "");
+      renderAuthUI();
+      refreshAll();
+    }
+
+    function switchAuthMode(mode) {
+      currentAuthMode = mode;
+      sessionStorage.setItem(STORAGE_KEYS.authMode, mode);
+      renderAuthUI();
+      refreshAll();
+    }
+
+    function hasActiveCredential() {
+      if (currentAuthMode === "dev-headers") return true;
+      if (currentAuthMode === "jwt") return Boolean(manualJwt);
+      if (currentAuthMode === "entra") {
+        return Boolean(entraTokens?.accessToken && (entraTokens.expiresAt || 0) > Date.now());
+      }
+      return false;
+    }
+
+    function renderAuthUI() {
+      const modeBadge = document.getElementById("authServerModeBadge");
+      modeBadge.className = `badge ${serverConfig.authMode === "entra" ? "valid" : (serverConfig.authMode === "local" ? "attest" : "warn")}`;
+      modeBadge.textContent = `SERVER: ${serverConfig.authMode}`;
+
+      document.getElementById("tabEntra").classList.toggle("active", currentAuthMode === "entra");
+      document.getElementById("tabJwt").classList.toggle("active", currentAuthMode === "jwt");
+      document.getElementById("tabDevHeaders").classList.toggle("active", currentAuthMode === "dev-headers");
+
+      document.getElementById("authPaneEntra").style.display = currentAuthMode === "entra" ? "flex" : "none";
+      document.getElementById("authPaneJwt").style.display = currentAuthMode === "jwt" ? "flex" : "none";
+      document.getElementById("authPaneDevHeaders").style.display = currentAuthMode === "dev-headers" ? "flex" : "none";
+
+      document.getElementById("devHeadersWarning").style.display = serverConfig.authMode === "entra" ? "block" : "none";
+
+      const headerBadge = document.getElementById("headerAuthBadge");
+
+      // Entra status
+      const entraInfo = document.getElementById("entraStatusInfo");
+      const btnRefresh = document.getElementById("btnEntraRefresh");
+      const btnCopy = document.getElementById("btnEntraCopy");
+      const btnSignOut = document.getElementById("btnEntraSignOut");
+      const btnSignIn = document.getElementById("btnEntraSignIn");
+      if (entraTokens?.accessToken) {
+        const claims = decodeJwtPayload(entraTokens.accessToken);
+        const actor = extractActorFromClaims(claims);
+        const roles = extractRolesFromClaims(claims);
+        const expSec = claims?.exp || Math.floor((entraTokens.expiresAt || 0) / 1000);
+        const expired = expSec * 1000 <= Date.now();
+        const roleHtml = roles.length
+          ? roles.map(r => `<span class="role-badge">${esc(r)}</span>`).join(" ")
+          : `<span class="sub">no roles</span>`;
+        entraInfo.innerHTML = `
+          <span class="badge ${expired ? "tampered" : "valid"}">${expired ? "EXPIRED" : "SIGNED IN"}</span>
+          <strong>${esc(actor)}</strong>
+          ${roleHtml}
+          <span class="sub mono">${esc(formatRemaining(expSec))}</span>
+        `;
+        btnSignIn.textContent = "Switch Account";
+        btnRefresh.disabled = !entraTokens.refreshToken;
+        btnCopy.style.display = "inline-block";
+        btnSignOut.style.display = "inline-block";
+      } else {
+        entraInfo.innerHTML = `
+          <span class="badge unverified">SIGNED OUT</span>
+          <span class="sub">Sign in with Microsoft Entra ID (OAuth2 Authorization Code + PKCE).</span>
+        `;
+        btnSignIn.textContent = "Sign in with Microsoft";
+        btnRefresh.disabled = true;
+        btnCopy.style.display = "none";
+        btnSignOut.style.display = "none";
+      }
+
+      // JWT preview
+      const jwtPreview = document.getElementById("jwtPreviewBox");
+      if (manualJwt) {
+        const claims = decodeJwtPayload(manualJwt);
+        if (claims) {
+          const actor = extractActorFromClaims(claims);
+          const roles = extractRolesFromClaims(claims);
+          const expired = Boolean(claims.exp && claims.exp * 1000 <= Date.now());
+          jwtPreview.className = `jwt-preview ${expired ? "expired" : ""}`;
+          jwtPreview.style.display = "block";
+          jwtPreview.innerHTML = `
+            <div class="auth-meta">
+              <span class="badge ${expired ? "tampered" : "valid"}">${expired ? "EXPIRED" : "JWT SET"}</span>
+              <strong>${esc(actor)}</strong>
+              ${roles.map(r => `<span class="role-badge">${esc(r)}</span>`).join(" ")}
+              <span class="sub">client-side preview only</span>
+            </div>
+            <pre>aud: ${esc(Array.isArray(claims.aud) ? claims.aud.join(", ") : (claims.aud || "(none)"))}
+iss: ${esc(claims.iss || "(none)")}
+exp: ${esc(claims.exp ? `${new Date(claims.exp * 1000).toISOString()} (${formatRemaining(claims.exp)})` : "(none)")}</pre>
+          `;
+        } else {
+          jwtPreview.className = "jwt-preview expired";
+          jwtPreview.style.display = "block";
+          jwtPreview.innerHTML = `<span class="badge tampered">UNPARSEABLE</span> Token payload could not be decoded as JWT JSON (will still be sent verbatim as Bearer token).`;
+        }
+      } else {
+        jwtPreview.style.display = "none";
+        jwtPreview.innerHTML = "";
+      }
+
+      // Header auth badge
+      if (currentAuthMode === "entra") {
+        if (entraTokens?.accessToken && (entraTokens.expiresAt || 0) > Date.now()) {
+          const claims = decodeJwtPayload(entraTokens.accessToken);
+          headerBadge.className = "badge valid";
+          headerBadge.textContent = `ENTRA: ${extractActorFromClaims(claims)}`;
+        } else {
+          headerBadge.className = "badge warn";
+          headerBadge.textContent = "ENTRA: SIGNED OUT";
+        }
+      } else if (currentAuthMode === "jwt") {
+        if (manualJwt) {
+          const claims = decodeJwtPayload(manualJwt);
+          const expired = Boolean(claims?.exp && claims.exp * 1000 <= Date.now());
+          headerBadge.className = `badge ${expired ? "tampered" : "valid"}`;
+          headerBadge.textContent = expired ? "JWT: EXPIRED" : `JWT: ${extractActorFromClaims(claims)}`;
+        } else {
+          headerBadge.className = "badge warn";
+          headerBadge.textContent = "JWT: NONE";
+        }
+      } else {
+        headerBadge.className = serverConfig.authMode === "entra" ? "badge warn" : "badge attest";
+        headerBadge.textContent = `DEV: ${actorInput.value.trim() || "alice@example.com"}`;
+      }
+    }
+
     function saveIdentity() {
       localStorage.setItem("hello_dapr_actor", actorInput.value.trim());
       localStorage.setItem("hello_dapr_roles", rolesInput.value.trim());
+      renderAuthUI();
     }
 
     function authHeaders(extra = {}) {
+      if (currentAuthMode === "entra") {
+        return entraTokens?.accessToken
+          ? { ...extra, "Authorization": `Bearer ${entraTokens.accessToken}` }
+          : { ...extra };
+      }
+      if (currentAuthMode === "jwt") {
+        return manualJwt
+          ? { ...extra, "Authorization": `Bearer ${manualJwt}` }
+          : { ...extra };
+      }
       const actor = actorInput.value.trim() || "alice@example.com";
       const roles = rolesInput.value.split(",").map(r => r.trim()).filter(Boolean);
       const claims = [
@@ -1208,27 +1889,40 @@ entry_hash: ${esc(d.entry_hash)}</pre>
     }
 
     async function refreshAll() {
-      const [
-        readyzRes, metricsRes, cursorsRes, incidentsRes,
-        mirrorWtRes, mirrorRejRes,
-        rep1Res, rep2Res,
-        wtListRes, daysCondensedRes,
-        chaosRes
-      ] = await Promise.allSettled([
+      if (currentAuthMode === "entra") {
+        await ensureFreshEntraToken();
+        renderAuthUI();
+      }
+      const authed = hasActiveCredential();
+
+      const publicRequests = Promise.allSettled([
         api("/api/checkpoint/readyz"),
-        api("/api/checkpoint/metrics", { headers: authHeaders() }),
-        api("/api/checkpoint/checkpoints?limit=100", { headers: authHeaders() }),
-        api("/api/checkpoint/incidents?limit=50", { headers: authHeaders() }),
         api("/api/worktype-mirror/work-types"),
         api("/api/worktype-mirror/rejected"),
         api("/api/time-tracker-1/health"),
-        api("/api/time-tracker-2/health"),
-        api("/api/time-tracker/work-types", { headers: authHeaders() }),
-        api("/api/time-tracker/days/condensed", { headers: authHeaders() }),
-        Promise.all([api("/api/chaos/ledger"), api("/api/chaos/events")])
+        api("/api/time-tracker-2/health")
       ]);
 
-      renderCheckpointer(readyzRes, metricsRes, cursorsRes, incidentsRes);
+      const protectedRequests = authed
+        ? Promise.allSettled([
+            api("/api/checkpoint/metrics", { headers: authHeaders() }),
+            api("/api/checkpoint/checkpoints?limit=100", { headers: authHeaders() }),
+            api("/api/checkpoint/incidents?limit=50", { headers: authHeaders() }),
+            api("/api/time-tracker/work-types", { headers: authHeaders() }),
+            api("/api/time-tracker/days/condensed", { headers: authHeaders() })
+          ])
+        : Promise.resolve(null);
+
+      const chaosRequest = serverConfig.chaosEnabled
+        ? Promise.all([api("/api/chaos/ledger"), api("/api/chaos/events")]).then(
+            value => ({ status: "fulfilled", value }),
+            reason => ({ status: "rejected", reason })
+          )
+        : Promise.resolve(null);
+
+      const [pub, prot, chaosRes] = await Promise.all([publicRequests, protectedRequests, chaosRequest]);
+      const [readyzRes, mirrorWtRes, mirrorRejRes, rep1Res, rep2Res] = pub;
+
       renderMirror(mirrorWtRes, mirrorRejRes);
 
       const r1 = document.getElementById("rep1Badge");
@@ -1238,19 +1932,46 @@ entry_hash: ${esc(d.entry_hash)}</pre>
       r2.className = `badge ${rep2Res.status === "fulfilled" ? "ready" : "tampered"}`;
       r2.textContent = rep2Res.status === "fulfilled" ? `${rep2Res.value.instance_id}: OK` : "r2: DOWN";
 
-      const wtList = wtListRes.status === "fulfilled" ? wtListRes.value : [];
-      if (wtListRes.status === "fulfilled") {
-        renderProducerStreams("workTypesList", wtList, "work-types");
-      }
-      if (daysCondensedRes.status === "fulfilled") {
-        renderCondensedDays(daysCondensedRes.value, wtList);
-      }
-      if (wtListRes.status === "rejected" || daysCondensedRes.status === "rejected") {
-        const reason = wtListRes.reason?.message || daysCondensedRes.reason?.message || "Failed to load time-tracker streams";
-        setBanner("producerFeedback", "err", esc(reason));
+      if (authed && prot) {
+        const [metricsRes, cursorsRes, incidentsRes, wtListRes, daysCondensedRes] = prot;
+        renderCheckpointer(readyzRes, metricsRes, cursorsRes, incidentsRes);
+
+        const wtList = wtListRes.status === "fulfilled" ? wtListRes.value : [];
+        if (wtListRes.status === "fulfilled") {
+          renderProducerStreams("workTypesList", wtList, "work-types");
+        }
+        if (daysCondensedRes.status === "fulfilled") {
+          renderCondensedDays(daysCondensedRes.value, wtList);
+        }
+        if (wtListRes.status === "rejected" || daysCondensedRes.status === "rejected") {
+          const reason = wtListRes.reason?.message || daysCondensedRes.reason?.message || "Failed to load time-tracker streams";
+          setBanner("producerFeedback", "err", esc(reason));
+        }
+      } else {
+        const badge = document.getElementById("cpReadyBadge");
+        if (readyzRes.status === "fulfilled") {
+          const r = readyzRes.value;
+          const st = r.status || "ready";
+          badge.className = `badge ${st === "degraded" ? "degraded" : "ready"}`;
+          badge.textContent = st === "degraded"
+            ? `DEGRADED (${r.halted_streams} halted, ${r.gap_timeouts} gap timeouts)`
+            : "READY";
+        } else {
+          badge.className = "badge tampered";
+          badge.textContent = "UNAVAILABLE";
+        }
+        document.getElementById("cpTimestamps").textContent = "Authentication required for protected checkpoint data.";
+        const cpErr = document.getElementById("cpErr");
+        cpErr.className = "banner";
+        cpErr.textContent = "Sign in with Entra ID or paste a Bearer JWT above to view protected ledger & checkpoint data.";
+        cpErr.style.display = "block";
+        document.getElementById("cpKpis").innerHTML = "";
+        document.getElementById("cursorsList").innerHTML = "";
+        document.getElementById("incidentsList").innerHTML = "";
+        setBanner("producerFeedback", "", "Sign in with Entra ID or paste a Bearer JWT above to view protected ledger & checkpoint data.");
       }
 
-      if (chaosRes.status === "fulfilled") {
+      if (chaosRes && chaosRes.status === "fulfilled") {
         const [ledgerGroups, events] = chaosRes.value;
         renderChaos(ledgerGroups, events);
       }
@@ -1266,8 +1987,64 @@ entry_hash: ${esc(d.entry_hash)}</pre>
       }
     }
 
-    refreshAll();
-    toggleAutoRefresh();
+    async function initApp() {
+      // 1. Load runtime config from /config.json
+      try {
+        const res = await fetch("/config.json", { cache: "no-store" });
+        if (res.ok) {
+          const cfg = await res.json();
+          serverConfig = { ...DEFAULT_SERVER_CONFIG, ...cfg };
+        }
+      } catch {
+        serverConfig = { ...DEFAULT_SERVER_CONFIG };
+      }
+
+      // 2. Populate Entra config inputs
+      populateEntraConfigInputs();
+      if (manualJwt) {
+        document.getElementById("jwtInput").value = manualJwt;
+      }
+
+      // 3. Hide local docs links when not on localhost / 127.0.0.1
+      const host = window.location.hostname;
+      if (host !== "localhost" && host !== "127.0.0.1") {
+        document.getElementById("localDocsLinks").style.display = "none";
+      }
+
+      // 4. Reflect disabled chaos / mirror reset routes at the ACA edge
+      if (serverConfig.chaosEnabled === false) {
+        document.getElementById("chaosDisabledBanner").style.display = "block";
+        document.getElementById("btnChaosSuite").disabled = true;
+        document.getElementById("btnRaceCollision").disabled = true;
+        document.getElementById("btnRaceStorm").disabled = true;
+        document.getElementById("btnResetMirror").style.display = "none";
+      }
+
+      // 5. Handle Entra OAuth2 PKCE redirect callback
+      const callbackHandled = await handleEntraRedirectCallback();
+
+      // 6. Pick initial auth mode
+      const savedMode = sessionStorage.getItem(STORAGE_KEYS.authMode);
+      const validModes = ["entra", "jwt", "dev-headers"];
+      if (callbackHandled || entraTokens?.accessToken) {
+        currentAuthMode = "entra";
+      } else if (savedMode && validModes.includes(savedMode) && !(serverConfig.authMode === "entra" && savedMode === "dev-headers")) {
+        currentAuthMode = savedMode;
+      } else if (serverConfig.authMode === "entra") {
+        currentAuthMode = "entra";
+      } else if (serverConfig.authMode === "local") {
+        currentAuthMode = "jwt";
+      } else {
+        currentAuthMode = "dev-headers";
+      }
+
+      // 7. Render auth UI, load data, start polling
+      renderAuthUI();
+      await refreshAll();
+      toggleAutoRefresh();
+    }
+
+    initApp();
   </script>
 </body>
 </html>

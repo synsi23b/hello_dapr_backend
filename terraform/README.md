@@ -118,6 +118,7 @@ cd ../..
 
 Edit `terraform/apps/terraform.tfvars` with:
 - `subscription_id`, `entra_client_id`, `registry_prefix` (e.g. `ghcr.io/<your-org>`)
+- Optional `entra_scope` for the dashboard SPA login button (defaults to `api://<entra_client_id>/access_as_user`). To use interactive Entra ID sign-in in the dashboard, register `https://<ca-nginx-fqdn>/` as a **Single-page application (SPA)** Redirect URI on your Entra App Registration with `accessTokenAcceptedVersion: 2` and an exposed API scope.
 - `mongo_uri` from your **MongoDB Atlas M0 free tier** cluster (allow `0.0.0.0/0` in Atlas Network Access so ACA Consumption outbound IPs can connect) and `mongo_db` (default `hello_dapr`)
 - `allowlist_json` with the versioned key ID from Step 3 (otherwise `ca-checkpoint-receiver` and `ca-worktype-mirror` reject all events from `time-tracker`)
 - Do **not** set `APP_API_TOKEN` or `DAPR_LEDGER_INSECURE_DEV` in ACA — Azure Container Apps automatically generates and injects `APP_API_TOKEN` per revision and configures `daprd` to send `dapr-api-token`, keeping all fail-closed checks on.

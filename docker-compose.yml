@@ -444,6 +444,11 @@ services:
     build: ./nginx
     ports:
       - "8080:80"
+    environment:
+      UI_AUTH_MODE: ${AUTH_MODE:-insecure-headers}
+      ENTRA_TENANT_ID: ${ENTRA_TENANT_ID:-}
+      ENTRA_CLIENT_ID: ${ENTRA_CLIENT_ID:-}
+      ENTRA_SCOPE: ${ENTRA_SCOPE:-}
     depends_on:
       - time-tracker-1
       - time-tracker-1-dapr

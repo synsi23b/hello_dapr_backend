@@ -50,6 +50,12 @@ variable "entra_client_id" {
   default     = ""
 }
 
+variable "entra_scope" {
+  description = "Optional Microsoft Entra ID OAuth2 scope requested by the dashboard SPA (defaults to 'api://<entra_client_id>/access_as_user' when entra_client_id is set)."
+  type        = string
+  default     = ""
+}
+
 variable "read_role" {
   description = "Optional Entra ID app role value required to read checkpoint-receiver audit endpoints (recommended in production)."
   type        = string
