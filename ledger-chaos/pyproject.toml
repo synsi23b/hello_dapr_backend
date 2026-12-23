@@ -4,11 +4,11 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ledger-chaos"
-version = "0.4.0"
+version = "0.4.1"
 description = "Consumes dapr-ledger events, performs reversible tampering & attacks, and coordinates replica races."
 requires-python = ">=3.14"
 dependencies = [
-    "dapr-ledger[mongo,fastapi,azure]==0.4.0",
+    "dapr-ledger[mongo,fastapi,azure]==0.4.1",
 ]
 
 [tool.hatch.build.targets.wheel]

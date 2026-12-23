@@ -87,11 +87,19 @@ class TestWorktypeMirror(unittest.IsolatedAsyncioTestCase):
             rogue_signer = LocalSigner(root / "keys" / "rogue.pem")
             resolver = LocalPemKeyResolver(key_path=tt_pub)
 
-            app = create_app(key_resolver=resolver, public_key_path=tt_pub)
+            app = create_app(
+                key_resolver=resolver,
+                public_key_path=tt_pub,
+                app_api_token="test-dapr-token",
+            )
 
             async with app.router.lifespan_context(app):
                 transport = httpx2.ASGITransport(app=app)
-                async with httpx2.AsyncClient(transport=transport, base_url="http://mirror") as client:
+                async with httpx2.AsyncClient(
+                    transport=transport,
+                    base_url="http://mirror",
+                    headers={"dapr-api-token": "test-dapr-token"},
+                ) as client:
                     # Subscribe config
                     sub = await client.get("/dapr/subscribe")
                     self.assertEqual(sub.status_code, 200)
@@ -274,11 +282,19 @@ class TestWorktypeMirror(unittest.IsolatedAsyncioTestCase):
                     allow_all_local=False,
                 )
             )
-            app = create_app(key_resolver=resolver, policy=policy)
+            app = create_app(
+                key_resolver=resolver,
+                policy=policy,
+                app_api_token="test-dapr-token",
+            )
 
             async with app.router.lifespan_context(app):
                 transport = httpx2.ASGITransport(app=app)
-                async with httpx2.AsyncClient(transport=transport, base_url="http://mirror") as client:
+                async with httpx2.AsyncClient(
+                    transport=transport,
+                    base_url="http://mirror",
+                    headers={"dapr-api-token": "test-dapr-token"},
+                ) as client:
                     health = await client.get("/health")
                     self.assertEqual(health.status_code, 200)
                     self.assertEqual(health.json()["trusted_key_ids"], [trusted_signer.key_id])

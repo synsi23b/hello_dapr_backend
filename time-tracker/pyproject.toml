@@ -4,11 +4,11 @@ build-backend = "hatchling.build"
 
 [project]
 name = "time-tracker"
-version = "0.4.0"
+version = "0.4.1"
 description = "Append-only, hash-chained, cryptographically signed work-type & time-tracking ledgers."
 requires-python = ">=3.14"
 dependencies = [
-    "dapr-ledger[mongo,fastapi,azure]==0.4.0",
+    "dapr-ledger[mongo,fastapi,azure]==0.4.1",
 ]
 
 [tool.hatch.build.targets.wheel]

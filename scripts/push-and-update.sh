@@ -34,7 +34,7 @@ deploy_one() {
   fi
 
   echo "==> Building ${image} (linux/amd64) from ${context}"
-  docker build --platform linux/amd64 "${build_args[@]}" -t "$image" "$context"
+  docker build --platform linux/amd64 ${build_args[@]+"${build_args[@]}"} -t "$image" "$context"
 
   echo "==> Pushing ${image}"
   docker push "$image"

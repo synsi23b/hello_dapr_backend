@@ -466,16 +466,16 @@ wheels = [
 
 [[package]]
 name = "dapr-ledger"
-version = "0.4.0"
+version = "0.4.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cryptography" },
     { name = "httpx2" },
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/42/c9/c61f2d0c1476385e0f940ce44401fdce10b12ba36a3e4079a15a0034abf2/dapr_ledger-0.4.0.tar.gz", hash = "sha256:2a8062bb3e765213eb37e7fad27eb309f21e8521e3072267651145c16dfbfc88", size = 400723, upload-time = "2026-12-21T15:28:29.495Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/0c/06/7767422da3e63aa86feed9cc1c51d0c6e58065899c215ea93478b6897692/dapr_ledger-0.4.1.tar.gz", hash = "sha256:c7ad67e8e2a7f9297e8c0f8a5152f43ed8e0d165fa3ff984b50227deee2d1748", size = 421886, upload-time = "2026-12-23T06:38:52.657Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/38/41/25733e5b8ddf7a0b078b7c9e01c88c50801648154e84e1ed1a8886abb0f8/dapr_ledger-0.4.0-py3-none-any.whl", hash = "sha256:8ae950170403a81f2dae0c66898c4a79e58e396089d46982eb255eef55e6d30c", size = 178265, upload-time = "2026-12-21T15:28:28.174Z" },
+    { url = "https://files.pythonhosted.org/packages/35/b2/265a49c1e9ab97072adcfcfc2435f85fe3c0d4cdfaf31f9f0ead536c5185/dapr_ledger-0.4.1-py3-none-any.whl", hash = "sha256:0151c6db743c0891721344c4565ad239701ebef64356c107f180b15aa8909de0", size = 191805, upload-time = "2026-12-23T06:38:51.162Z" },
 ]
 
 [package.optional-dependencies]
@@ -573,14 +573,14 @@ wheels = [
 
 [[package]]
 name = "hello-dapr-backend"
-version = "0.4.0"
+version = "0.4.1"
 source = { virtual = "." }
 dependencies = [
     { name = "dapr-ledger", extra = ["azure", "fastapi", "mongo"] },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "dapr-ledger", extras = ["mongo", "fastapi", "azure"], specifier = "==0.4.0" }]
+requires-dist = [{ name = "dapr-ledger", extras = ["mongo", "fastapi", "azure"], specifier = "==0.4.1" }]
 
 [[package]]
 name = "httpcore2"

@@ -18,7 +18,7 @@ variable "cae_state_path" {
 variable "checkpoint_receiver_image" {
   description = "Container image for checkpoint receiver."
   type        = string
-  default     = "ghcr.io/synsi23b/dapr-ledger-checkpoint:0.4.0"
+  default     = "ghcr.io/synsi23b/dapr-ledger-checkpoint:0.4.1"
 }
 
 variable "registry_prefix" {

@@ -360,7 +360,7 @@ services:
       - redis
 
   ledger-checkpoint:
-    image: ghcr.io/synsi23b/dapr-ledger-checkpoint:0.4.0
+    image: ghcr.io/synsi23b/dapr-ledger-checkpoint:0.4.1
     read_only: true
     cap_drop:
       - ALL
@@ -389,6 +389,7 @@ services:
       LEDGER_TOPIC: ledger-entries
       APP_API_TOKEN: ${CHECKPOINT_APP_API_TOKEN:-local-dapr-app-token}
       AUTH_MODE: ${AUTH_MODE:-insecure-headers}
+      DASHBOARD_ENABLED: "1"
       DAPR_LEDGER_INSECURE_DEV: "1"
       ATTESTATION_CLOCK_SKEW_SECONDS: "3"
       GAP_TIMEOUT_SECONDS: "10"

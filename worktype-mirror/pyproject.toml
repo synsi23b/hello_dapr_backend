@@ -4,11 +4,11 @@ build-backend = "hatchling.build"
 
 [project]
 name = "worktype-mirror"
-version = "0.4.0"
+version = "0.4.1"
 description = "In-memory WorkType projection verified exclusively with time-tracker's ES256 public key."
 requires-python = ">=3.14"
 dependencies = [
-    "dapr-ledger[fastapi,azure]==0.4.0",
+    "dapr-ledger[fastapi,azure]==0.4.1",
 ]
 
 [tool.hatch.build.targets.wheel]

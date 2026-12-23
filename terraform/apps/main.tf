@@ -131,6 +131,10 @@ resource "azurerm_container_app" "checkpoint_receiver" {
         value = var.log_format
       }
       env {
+        name  = "DASHBOARD_ENABLED"
+        value = "1"
+      }
+      env {
         name  = "ALLOWLIST_JSON"
         value = var.allowlist_json
       }
