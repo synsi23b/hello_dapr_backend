@@ -209,6 +209,9 @@ server {
     listen 80;
 
     set $receiver_origin "https://<ca-checkpoint-receiver-internal-fqdn>";
+    # Extract the hostname explicitly instead of relying on $proxy_host (which can be empty/stale with variable proxy_pass).
+    set $receiver_host   "";
+    if ($receiver_origin ~* "^https?://([^/]+)") { set $receiver_host $1; }
 
     # Explicitly reject Dapr routes at the edge (defense-in-depth).
     location ^~ /dapr/   { return 404; }
@@ -223,7 +226,8 @@ server {
 
         # Required for ACA internal Envoy SNI + Host routing.
         proxy_ssl_server_name on;
-        proxy_set_header Host <ca-checkpoint-receiver-internal-fqdn>;
+        proxy_ssl_name $receiver_host;
+        proxy_set_header Host $receiver_host;
 
         # Forward Entra Bearer token; strip spoofable internal/auth headers.
         proxy_set_header Authorization $http_authorization;
@@ -238,6 +242,32 @@ server {
         return 404;
     }
 }
+```
+
+**Startup DNS resolver script (`nginx/25-patch-resolver.sh`):** Because `resolver __DNS_RESOLVER__` is a literal placeholder, run a hook right after nginx's `20-envsubst-on-templates.sh` to inject the container's `/etc/resolv.conf` CoreDNS IP into `/etc/nginx/conf.d/default.conf`:
+
+```sh
+#!/bin/sh
+set -eu
+
+CONF="/etc/nginx/conf.d/default.conf"
+if [ -f "$CONF" ] && grep -q "__DNS_RESOLVER__" "$CONF"; then
+  NS="$(awk '/^nameserver[[:space:]]+/ { print $2; exit }' /etc/resolv.conf)"
+  if [ -z "$NS" ]; then
+    NS="168.63.129.16"
+  fi
+  case "$NS" in
+    *:*) NS="[${NS}]" ;;
+  esac
+  sed -i "s/__DNS_RESOLVER__/${NS}/g" "$CONF"
+fi
+```
+
+Copy it into the image in `nginx/Dockerfile`:
+
+```dockerfile
+COPY 25-patch-resolver.sh /docker-entrypoint.d/25-patch-resolver.sh
+RUN chmod +x /docker-entrypoint.d/25-patch-resolver.sh
 ```
 
 > **Internal ACA (Private Hub & Spoke) override:** When `internal_load_balancer_enabled = true`, you can bypass DNS inside `ca-nginx` by pointing `proxy_pass` at the static ILB IP (`static_ip_address`) with explicit SNI, `Host`, and CA bundle verification (remove `resolver __DNS_RESOLVER__` if all upstreams use static IPs):
