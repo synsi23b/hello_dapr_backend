@@ -271,6 +271,52 @@
       color: #fecaca;
       font-size: 12px;
     }
+    .callout-warn {
+      margin-top: 6px;
+      padding: 6px 8px;
+      border-radius: 5px;
+      background: rgba(245, 158, 11, 0.14);
+      border: 1px solid rgba(245, 158, 11, 0.4);
+      color: #fde68a;
+      font-size: 12px;
+    }
+    .callout-ok {
+      margin-top: 6px;
+      padding: 6px 8px;
+      border-radius: 5px;
+      background: rgba(34, 197, 94, 0.12);
+      border: 1px solid rgba(34, 197, 94, 0.4);
+      color: #bbf7d0;
+      font-size: 12px;
+    }
+    .callout-dismiss {
+      float: right;
+      background: transparent;
+      color: inherit;
+      border: none;
+      padding: 0 4px;
+      font-size: 14px;
+      line-height: 1;
+      opacity: 0.75;
+      cursor: pointer;
+    }
+    .callout-dismiss:hover { opacity: 1; }
+    .verify-entry-row {
+      margin-top: 6px;
+      padding: 7px 9px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: rgba(15, 23, 42, 0.65);
+      font-size: 12px;
+    }
+    .verify-entry-row.tampered {
+      border-color: var(--tampered);
+      background: rgba(239, 68, 68, 0.12);
+    }
+    .verify-entry-row.valid {
+      border-color: rgba(34, 197, 94, 0.3);
+      color: var(--muted);
+    }
     .banner {
       padding: 8px 10px;
       border-radius: 6px;
@@ -562,6 +608,7 @@
         </form>
 
         <div id="producerFeedback" class="banner" style="display:none"></div>
+        <div id="verifyReportBox" style="display:none"></div>
 
         <div>
           <strong style="font-size:13px">Verified WorkTypes (<code>work_types</code>)</strong>
@@ -569,7 +616,7 @@
         </div>
         <div>
           <strong style="font-size:13px">Verified Days &mdash; Condensed Daily View (<code>GET /days/condensed</code>)</strong>
-          <div class="sub" style="margin-top:2px">MongoDB aggregation returns the newest version (highest <code>version</code>) per user &amp; day. The WORM Checkpointer above keeps all historical versions (<code>v1..vN</code>).</div>
+          <div class="sub" style="margin-top:2px">MongoDB aggregation returns the newest version (highest <code>version</code>) per user &amp; day. Chain verification results from <strong>Re-verify All</strong> / <strong>Inspect Chain</strong> are overlaid onto each user&rsquo;s cards so historical tampering is surfaced. The WORM Checkpointer above keeps all historical versions (<code>v1..vN</code>).</div>
           <div id="daysList" style="margin-top:8px"></div>
         </div>
       </section>
@@ -684,6 +731,17 @@
     let refreshInFlight = null;
     let selectedCheckpoint = null;
     let pollTimer = null;
+    let lastVerifyState = {
+      verifiedAt: null,
+      workTypesByKey: {},
+      daysByUser: {},
+      streamEntries: {}
+    };
+    let inspectedStreamId = null;
+    let inlineReadFeedback = {};
+    let lastWorkTypesList = [];
+    let lastCondensedDays = [];
+    let lastCondensedWorkTypes = [];
 
     function esc(val) {
       return String(val ?? "")
@@ -1024,8 +1082,25 @@
       }
     }
 
+    function resetVerifyState() {
+      lastVerifyState = {
+        verifiedAt: null,
+        workTypesByKey: {},
+        daysByUser: {},
+        streamEntries: {}
+      };
+      inspectedStreamId = null;
+      inlineReadFeedback = {};
+      const box = document.getElementById("verifyReportBox");
+      if (box) {
+        box.style.display = "none";
+        box.innerHTML = "";
+      }
+    }
+
     function signOutEntra() {
       saveEntraTokens(null);
+      resetVerifyState();
       renderAuthUI();
       setBanner("authFeedback", "ok", "Signed out locally (tokens cleared from sessionStorage).");
       refreshAll();
@@ -1050,6 +1125,7 @@
       manualJwt = "";
       document.getElementById("jwtInput").value = "";
       sessionStorage.removeItem(STORAGE_KEYS.manualJwt);
+      resetVerifyState();
       setBanner("authFeedback", "", "");
       renderAuthUI();
       refreshAll();
@@ -1332,6 +1408,196 @@ exp: ${esc(claims.exp ? `${new Date(claims.exp * 1000).toISOString()} (${formatR
       }
     }
 
+    function streamIdKey(routePrefix, key) {
+      return `${routePrefix === "work-types" ? "work_types" : "verified_days"}/${key}`;
+    }
+
+    function parseTamperedVersions(reasons = []) {
+      const versions = new Set();
+      for (const r of reasons || []) {
+        const m = String(r).match(/^v(\d+):/);
+        if (m) versions.add(Number(m[1]));
+      }
+      return versions;
+    }
+
+    function formatErrorDetail(err) {
+      const raw = err?.message ?? String(err ?? "unknown error");
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && (Array.isArray(parsed.reasons) || parsed.rollback)) {
+          const kind = parsed.rollback ? "Rollback" : "Tampered";
+          const reasons = Array.isArray(parsed.reasons) && parsed.reasons.length
+            ? parsed.reasons.join(", ")
+            : (parsed.message || raw);
+          const inst = parsed.instance_id ? ` (${parsed.instance_id})` : "";
+          return `${kind}: ${reasons}${inst}`;
+        }
+      } catch {
+        // not JSON
+      }
+      return raw;
+    }
+
+    function clearInlineFeedback(feedbackKey) {
+      delete inlineReadFeedback[feedbackKey];
+      renderProducerStreams("workTypesList", lastWorkTypesList, "work-types");
+      renderCondensedDays(lastCondensedDays, lastCondensedWorkTypes);
+    }
+
+    function clearVerifyReport() {
+      inspectedStreamId = null;
+      const box = document.getElementById("verifyReportBox");
+      if (box) {
+        box.style.display = "none";
+        box.innerHTML = "";
+      }
+    }
+
+    function renderInlineCallout(feedbackKey) {
+      const fb = inlineReadFeedback[feedbackKey];
+      if (!fb) return "";
+      const cls = fb.kind === "err" ? "callout-halt" : (fb.kind === "warn" ? "callout-warn" : "callout-ok");
+      return `<div class="${cls}"><button type="button" class="callout-dismiss" title="Dismiss" data-fb-key="${esc(feedbackKey)}" onclick="clearInlineFeedback(this.dataset.fbKey)">&times;</button>${fb.html}</div>`;
+    }
+
+    function renderVerifyReport() {
+      const box = document.getElementById("verifyReportBox");
+      if (!box) return;
+      const targets = [];
+      const seen = new Set();
+
+      for (const [key, summary] of Object.entries(lastVerifyState.workTypesByKey)) {
+        if (summary?.status === "tampered") {
+          const id = streamIdKey("work-types", key);
+          seen.add(id);
+          targets.push({ id, ledgerId: "work_types", routePrefix: "work-types", key, summary });
+        }
+      }
+      for (const [user, summary] of Object.entries(lastVerifyState.daysByUser)) {
+        if (summary?.status === "tampered") {
+          const id = streamIdKey("days", user);
+          seen.add(id);
+          targets.push({ id, ledgerId: "verified_days", routePrefix: "days", key: user, summary });
+        }
+      }
+      if (inspectedStreamId && !seen.has(inspectedStreamId)) {
+        const slashIdx = inspectedStreamId.indexOf("/");
+        if (slashIdx > 0) {
+          const ledgerId = inspectedStreamId.slice(0, slashIdx);
+          const key = inspectedStreamId.slice(slashIdx + 1);
+          const routePrefix = ledgerId === "work_types" ? "work-types" : "days";
+          const summary = ledgerId === "work_types"
+            ? lastVerifyState.workTypesByKey[key]
+            : lastVerifyState.daysByUser[key];
+          if (summary || lastVerifyState.streamEntries[inspectedStreamId]) {
+            targets.push({
+              id: inspectedStreamId,
+              ledgerId,
+              routePrefix,
+              key,
+              summary: summary || { status: "valid", tamper_reasons: [] }
+            });
+          }
+        }
+      }
+
+      if (targets.length === 0) {
+        box.style.display = "none";
+        box.innerHTML = "";
+        return;
+      }
+
+      const tsLabel = lastVerifyState.verifiedAt
+        ? `Last verified: ${esc(lastVerifyState.verifiedAt)}`
+        : "Per-stream verification";
+
+      const cardsHtml = targets.map(({ id, ledgerId, key, summary }) => {
+        const status = summary?.status || "unverified";
+        const reasons = summary?.tamper_reasons || [];
+        const entries = lastVerifyState.streamEntries[id];
+        const isTampered = status === "tampered";
+        let entriesHtml = "";
+
+        if (Array.isArray(entries) && entries.length > 0) {
+          const tamperedRows = entries.filter(item => item.status === "tampered");
+          const validRows = entries.filter(item => item.status !== "tampered");
+          const tamperedHtml = tamperedRows.map(item => {
+            const e = item.entry || {};
+            const ver = e.version ?? "?";
+            const dateStr = e.payload?.date ? ` &bull; ${esc(String(e.payload.date).slice(0, 10))}` : "";
+            const rowReasons = (item.tamper_reasons || []).join(", ");
+            return `
+              <div class="verify-entry-row tampered">
+                <div class="panel-head">
+                  <span><strong>v${esc(ver)}</strong>${dateStr}</span>
+                  <span class="badge tampered">TAMPERED</span>
+                </div>
+                <pre style="color:#fecaca">reasons: ${esc(rowReasons || "unknown")}</pre>
+                <pre>actor: ${esc(e.actor || "(none)")} | notes: ${esc(e.notes || "(none)")}
+entry_hash: ${esc(e.entry_hash || "(none)")}</pre>
+                <details>
+                  <summary>Inspect tampered entry JSON</summary>
+                  <pre>${esc(JSON.stringify(e, null, 2))}</pre>
+                </details>
+              </div>
+            `;
+          }).join("");
+
+          let validHtml = "";
+          if (validRows.length > 0) {
+            if (inspectedStreamId === id) {
+              validHtml = validRows.map(item => {
+                const e = item.entry || {};
+                const ver = e.version ?? "?";
+                const dateStr = e.payload?.date ? ` &bull; ${esc(String(e.payload.date).slice(0, 10))}` : "";
+                return `
+                  <div class="verify-entry-row valid">
+                    <div class="panel-head">
+                      <span><strong>v${esc(ver)}</strong>${dateStr} &mdash; ${esc(e.notes || "")}</span>
+                      <span class="badge valid">VALID</span>
+                    </div>
+                    <pre>entry_hash: ${esc(String(e.entry_hash || "").slice(0, 20))}... | actor: ${esc(e.actor || "")}</pre>
+                  </div>
+                `;
+              }).join("");
+            } else {
+              const pills = validRows.map(item => `v${esc(item.entry?.version ?? "?")}`).join(", ");
+              validHtml = `<div class="sub" style="margin-top:6px">Valid versions: <span class="mono">${pills}</span></div>`;
+            }
+          }
+          entriesHtml = tamperedHtml + validHtml;
+        } else if (isTampered) {
+          entriesHtml = `<div class="sub" style="margin-top:6px">Per-version breakdown unavailable (stream may have been rolled back or deleted).</div>`;
+        }
+
+        return `
+          <div class="card ${esc(status)}" style="margin-bottom:8px">
+            <div class="panel-head">
+              <span><span class="badge ledger">${esc(ledgerId)}</span> <strong>${esc(key)}</strong></span>
+              <span class="badge ${esc(status)}">${esc(status)}</span>
+            </div>
+            ${reasons.length ? `<pre style="color:var(--tampered)">reasons: ${esc(reasons.join(", "))}</pre>` : ""}
+            ${entriesHtml}
+          </div>
+        `;
+      }).join("");
+
+      box.style.display = "block";
+      box.innerHTML = `
+        <div class="card ${targets.some(t => t.summary?.status === "tampered") ? "tampered" : "valid"}" style="margin-bottom:0">
+          <div class="panel-head" style="margin-bottom:6px">
+            <strong>Chain Verification Report</strong>
+            <div style="display:flex;align-items:center;gap:8px">
+              <span class="sub">${tsLabel}</span>
+              <button type="button" class="ghost" style="padding:2px 8px;font-size:11px" onclick="clearVerifyReport()">Close</button>
+            </div>
+          </div>
+          ${cardsHtml}
+        </div>
+      `;
+    }
+
     async function verifyAllLedgers() {
       setBanner("producerFeedback", "", "");
       try {
@@ -1340,27 +1606,166 @@ exp: ${esc(claims.exp ? `${new Date(claims.exp * 1000).toISOString()} (${formatR
           api("/api/time-tracker/days/verify", { headers: authHeaders() }),
           api("/api/time-tracker/days/condensed", { headers: authHeaders() })
         ]);
+
+        const wtMap = {};
+        for (const s of wts) wtMap[s.stream_key] = s;
+        const dayMap = {};
+        for (const s of days) dayMap[s.stream_key] = s;
+
+        lastVerifyState.verifiedAt = new Date().toISOString();
+        lastVerifyState.workTypesByKey = wtMap;
+        lastVerifyState.daysByUser = dayMap;
+
+        const tamperedList = [
+          ...wts.filter(s => s.status === "tampered").map(s => ({ ledgerId: "work_types", routePrefix: "work-types", s })),
+          ...days.filter(s => s.status === "tampered").map(s => ({ ledgerId: "verified_days", routePrefix: "days", s }))
+        ];
+
+        const keepIds = new Set(tamperedList.map(t => streamIdKey(t.routePrefix, t.s.stream_key)));
+        if (inspectedStreamId) keepIds.add(inspectedStreamId);
+        for (const existingId of Object.keys(lastVerifyState.streamEntries)) {
+          if (!keepIds.has(existingId)) {
+            delete lastVerifyState.streamEntries[existingId];
+          }
+        }
+
+        if (tamperedList.length > 0) {
+          const detailResults = await Promise.allSettled(
+            tamperedList.map(t =>
+              api(`/api/time-tracker/${t.routePrefix}/${encodeURIComponent(t.s.stream_key)}/verify`, { headers: authHeaders() })
+            )
+          );
+          tamperedList.forEach((t, idx) => {
+            const res = detailResults[idx];
+            if (res.status === "fulfilled" && Array.isArray(res.value)) {
+              lastVerifyState.streamEntries[streamIdKey(t.routePrefix, t.s.stream_key)] = res.value;
+            }
+          });
+        }
+
         renderProducerStreams("workTypesList", wts, "work-types");
         renderCondensedDays(condensed, wts);
-        const tampered = [...wts, ...days].filter(s => s.status === "tampered").length;
-        setBanner(
-          "producerFeedback",
-          tampered ? "err" : "ok",
-          tampered
-            ? `Verification found <strong>${tampered}</strong> tampered stream(s)!`
-            : `All ${wts.length} worktype(s) and ${days.length} verified day stream(s) passed full ES256 + JCS chain verification.`
-        );
+        renderVerifyReport();
+
+        if (tamperedList.length > 0) {
+          const summaryStr = tamperedList
+            .map(({ ledgerId, s }) => {
+              const rs = (s.tamper_reasons || []).join(", ");
+              return `<code>${esc(ledgerId)}/${esc(s.stream_key)}</code>${rs ? ` (${esc(rs)})` : ""}`;
+            })
+            .join(", ");
+          setBanner(
+            "producerFeedback",
+            "err",
+            `Verification found <strong>${tamperedList.length}</strong> tampered stream(s): ${summaryStr}. See the per-version Chain Verification Report below.`
+          );
+        } else {
+          setBanner(
+            "producerFeedback",
+            "ok",
+            `All ${wts.length} worktype(s) and ${days.length} verified day stream(s) passed full ES256 + JCS chain verification.`
+          );
+        }
       } catch (err) {
-        setBanner("producerFeedback", "err", esc(err.message));
+        setBanner("producerFeedback", "err", esc(formatErrorDetail(err)));
       }
     }
 
     async function safeReadStream(routePrefix, key) {
+      const fbKey = `${routePrefix}/${key}`;
+      const label = `${routePrefix === "work-types" ? "work_types" : "verified_days"}/${key}`;
       try {
         const entry = await api(`/api/time-tracker/${routePrefix}/${encodeURIComponent(key)}`, { headers: authHeaders() });
-        setBanner("producerFeedback", "ok", `Safe read <strong>${esc(routePrefix)}/${esc(key)}</strong> verified up to v${esc(entry.version)} (<code>${esc(entry.entry_hash.slice(0, 12))}...</code>).`);
+        const knownVerify = routePrefix === "work-types"
+          ? lastVerifyState.workTypesByKey[key]
+          : lastVerifyState.daysByUser[key];
+        if (knownVerify?.status === "tampered") {
+          const msg = `Safe read (get_latest) returned <strong>v${esc(entry.version)}</strong> (<code>${esc(entry.entry_hash.slice(0, 12))}...</code>) using incremental head verification, so tampering in older versions (&lt; v${esc(entry.version)}) is not re-scanned by <code>get_latest()</code>. Use <strong>Safe Read History</strong> or <strong>Inspect Chain (/verify)</strong> to see the full chain failure.`;
+          inlineReadFeedback[fbKey] = { kind: "warn", html: msg };
+          setBanner("producerFeedback", "warn", `<strong>${esc(label)}</strong>: ${msg}`);
+        } else {
+          const msg = `Safe Read (<code>get_latest</code>) verified up to <strong>v${esc(entry.version)}</strong> (<code>${esc(entry.entry_hash.slice(0, 12))}...</code>).`;
+          inlineReadFeedback[fbKey] = { kind: "ok", html: msg };
+          setBanner("producerFeedback", "ok", `<strong>${esc(label)}</strong>: ${msg}`);
+        }
       } catch (err) {
-        setBanner("producerFeedback", "err", `Safe read <strong>${esc(routePrefix)}/${esc(key)}</strong> blocked: ${esc(err.message)}`);
+        const detail = formatErrorDetail(err);
+        const msg = `Safe Read (<code>get_latest</code>) blocked: ${esc(detail)}`;
+        inlineReadFeedback[fbKey] = { kind: "err", html: msg };
+        setBanner("producerFeedback", "err", `<strong>${esc(label)}</strong>: ${msg}`);
+      }
+      renderProducerStreams("workTypesList", lastWorkTypesList, "work-types");
+      renderCondensedDays(lastCondensedDays, lastCondensedWorkTypes);
+    }
+
+    async function safeReadHistory(routePrefix, key) {
+      const fbKey = `${routePrefix}/${key}`;
+      const label = `${routePrefix === "work-types" ? "work_types" : "verified_days"}/${key}`;
+      try {
+        const history = await api(`/api/time-tracker/${routePrefix}/${encodeURIComponent(key)}/history`, { headers: authHeaders() });
+        const count = Array.isArray(history) ? history.length : 0;
+        const firstVer = count > 0 ? history[0].version : "?";
+        const lastVer = count > 0 ? history[count - 1].version : "?";
+        const msg = `Safe Read History verified all ${esc(count)} entry(ies) (<code>v${esc(firstVer)}..v${esc(lastVer)}</code>).`;
+        inlineReadFeedback[fbKey] = { kind: "ok", html: msg };
+        setBanner("producerFeedback", "ok", `<strong>${esc(label)}</strong>: ${msg}`);
+      } catch (err) {
+        const detail = formatErrorDetail(err);
+        const msg = `Safe Read History blocked: ${esc(detail)}`;
+        inlineReadFeedback[fbKey] = { kind: "err", html: msg };
+        setBanner("producerFeedback", "err", `<strong>${esc(label)}</strong>: ${msg}`);
+      }
+      renderProducerStreams("workTypesList", lastWorkTypesList, "work-types");
+      renderCondensedDays(lastCondensedDays, lastCondensedWorkTypes);
+    }
+
+    async function inspectStreamChain(routePrefix, key) {
+      const id = streamIdKey(routePrefix, key);
+      const fbKey = `${routePrefix}/${key}`;
+      try {
+        const verified = await api(`/api/time-tracker/${routePrefix}/${encodeURIComponent(key)}/verify`, { headers: authHeaders() });
+        const entries = Array.isArray(verified) ? verified : [];
+        lastVerifyState.streamEntries[id] = entries;
+        const reasons = [];
+        for (const item of entries) {
+          const ver = item.entry?.version ?? "?";
+          for (const r of item.tamper_reasons || []) {
+            reasons.push(`v${ver}:${r}`);
+          }
+        }
+        const status = reasons.length > 0 ? "tampered" : "valid";
+        const latestVer = entries.length > 0 ? entries[entries.length - 1].entry?.version ?? null : null;
+        const summary = {
+          stream_key: key,
+          latest_version: latestVer,
+          status,
+          tamper_reasons: reasons
+        };
+        if (routePrefix === "work-types") {
+          lastVerifyState.workTypesByKey[key] = summary;
+        } else {
+          lastVerifyState.daysByUser[key] = summary;
+        }
+        lastVerifyState.verifiedAt = new Date().toISOString();
+        inspectedStreamId = id;
+        renderProducerStreams("workTypesList", lastWorkTypesList, "work-types");
+        renderCondensedDays(lastCondensedDays, lastCondensedWorkTypes);
+        renderVerifyReport();
+        if (reasons.length > 0) {
+          setBanner("producerFeedback", "err", `Chain inspection found tampering in <code>${esc(id)}</code>: ${esc(reasons.join(", "))}`);
+        } else {
+          setBanner("producerFeedback", "ok", `Chain inspection verified all ${entries.length} version(s) of <code>${esc(id)}</code>.`);
+        }
+        const box = document.getElementById("verifyReportBox");
+        if (box && typeof box.scrollIntoView === "function") {
+          box.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
+      } catch (err) {
+        const detail = formatErrorDetail(err);
+        inlineReadFeedback[fbKey] = { kind: "err", html: `Inspect Chain failed: ${esc(detail)}` };
+        setBanner("producerFeedback", "err", `Inspect Chain failed for <code>${esc(id)}</code>: ${esc(detail)}`);
+        renderProducerStreams("workTypesList", lastWorkTypesList, "work-types");
+        renderCondensedDays(lastCondensedDays, lastCondensedWorkTypes);
       }
     }
 
@@ -1769,22 +2174,49 @@ key_id: ${esc(r.key_id || "(none)")} | at: ${esc(r.received_at)}</pre>
     }
 
     function renderProducerStreams(containerId, streams, routePrefix) {
-      document.getElementById(containerId).innerHTML = streams.length === 0
+      if (routePrefix === "work-types") {
+        lastWorkTypesList = Array.isArray(streams) ? streams : [];
+      }
+      const list = Array.isArray(streams) ? streams : [];
+      document.getElementById(containerId).innerHTML = list.length === 0
         ? `<div class="card"><pre>No entries yet.</pre></div>`
-        : streams.map(s => `
-          <div class="card ${esc(s.status)}">
+        : list.map(s => {
+          let displayStatus = s.status;
+          let displayReasons = Array.isArray(s.tamper_reasons) ? [...s.tamper_reasons] : [];
+          if (displayStatus === "unverified" && routePrefix === "work-types") {
+            const cached = lastVerifyState.workTypesByKey[s.stream_key];
+            if (cached) {
+              if (cached.latest_version === s.latest_version) {
+                displayStatus = cached.status;
+                displayReasons = Array.isArray(cached.tamper_reasons) ? [...cached.tamper_reasons] : [];
+              } else if (cached.status === "tampered") {
+                displayStatus = "tampered";
+                displayReasons = [
+                  ...(Array.isArray(cached.tamper_reasons) ? cached.tamper_reasons : []),
+                  "new_version_appended_since_last_verify"
+                ];
+              }
+            }
+          }
+          const fbKey = `${routePrefix}/${s.stream_key}`;
+          return `
+          <div class="card ${esc(displayStatus)}">
             <div class="panel-head">
               <strong>${esc(s.stream_key)} (v${esc(s.latest_version ?? "?")})</strong>
-              <span class="badge ${esc(s.status)}">${esc(s.status)}</span>
+              <span class="badge ${esc(displayStatus)}">${esc(displayStatus)}</span>
             </div>
             <pre>actor: ${esc(s.actor)} | key_id: ${esc(s.key_id)} (${esc(s.algorithm)})</pre>
-            ${(s.tamper_reasons || []).length ? `<pre style="color:var(--tampered)">reasons: ${esc(s.tamper_reasons.join(", "))}</pre>` : ""}
+            ${displayReasons.length ? `<pre style="color:var(--tampered)">reasons: ${esc(displayReasons.join(", "))}</pre>` : ""}
             <pre>${esc(JSON.stringify(s.payload, null, 2))}</pre>
             <div class="actions">
-              <button class="ghost" onclick="safeReadStream('${esc(routePrefix)}','${esc(s.stream_key)}')">Safe Read (get_latest)</button>
+              <button class="ghost" data-route="${esc(routePrefix)}" data-key="${esc(s.stream_key)}" onclick="safeReadStream(this.dataset.route, this.dataset.key)">Safe Read (get_latest)</button>
+              <button class="ghost" data-route="${esc(routePrefix)}" data-key="${esc(s.stream_key)}" onclick="safeReadHistory(this.dataset.route, this.dataset.key)">Safe Read History</button>
+              <button class="warn" data-route="${esc(routePrefix)}" data-key="${esc(s.stream_key)}" onclick="inspectStreamChain(this.dataset.route, this.dataset.key)">Inspect Chain (/verify)</button>
             </div>
+            ${renderInlineCallout(fbKey)}
           </div>
-        `).join("");
+        `;
+        }).join("");
     }
 
     function renderChaos(ledgerGroups, events) {
@@ -1849,44 +2281,124 @@ prev_hash: ${esc(e.prev_hash ?? "null")}</pre>
     }
 
     function renderCondensedDays(days, workTypes = []) {
+      lastCondensedDays = Array.isArray(days) ? days : [];
+      lastCondensedWorkTypes = Array.isArray(workTypes) ? workTypes : [];
       const wtMap = {};
-      for (const wt of workTypes || []) {
+      for (const wt of lastCondensedWorkTypes) {
         if (wt.payload?.type) wtMap[wt.payload.type] = wt.payload;
       }
-      document.getElementById("daysList").innerHTML = days.length === 0
-        ? `<div class="card"><pre>No verified days yet. Log a day above.</pre></div>`
-        : days.map(d => {
-            const isoDate = String(d.date || "");
-            const shortDate = isoDate.slice(0, 10);
-            const revText = d.revisions_for_day > 1
-              ? `latest of ${d.revisions_for_day} versions (${d.versions_for_day.map(v => `v${v}`).join(", ")})`
-              : `v${d.version}`;
-            const chips = (d.entries || []).map(([wt, ver, start, end]) => {
-              const color = wtMap[wt]?.color || "#38bdf8";
-              const label = wtMap[wt]?.label || wt;
-              return `<span class="time-chip"><span class="swatch" style="background:${esc(color)};margin-right:0"></span><strong>${esc(label)}</strong> <small style="color:var(--muted)">(${esc(wt)} v${esc(ver)})</small> ${String(start).padStart(2, "0")}:00&ndash;${String(end).padStart(2, "0")}:00</span>`;
-            }).join("");
-            return `
-              <div class="card ${esc(d.status)}">
-                <div class="panel-head">
-                  <span>
-                    <strong>${esc(d.user)}</strong> &bull; <strong>${esc(shortDate)}</strong>
-                    <span class="badge ledger">${esc(d.total_hours)}h</span>
-                    <span class="badge attest">${esc(revText)}</span>
-                  </span>
-                  <span class="badge ${esc(d.status)}">${esc(d.status)}</span>
-                </div>
-                <div class="time-chip-row">${chips}</div>
-                ${(d.tamper_reasons || []).length ? `<pre style="color:var(--tampered)">reasons: ${esc(d.tamper_reasons.join(", "))}</pre>` : ""}
-                <pre>date: ${esc(isoDate)} | mongo _id: ${esc(d.mongo_id || "(memory)")}
+
+      const renderedUsers = new Set();
+      const dayCards = lastCondensedDays.map(d => {
+        renderedUsers.add(d.user);
+        const isoDate = String(d.date || "");
+        const shortDate = isoDate.slice(0, 10);
+        const revText = d.revisions_for_day > 1
+          ? `latest of ${d.revisions_for_day} versions (${d.versions_for_day.map(v => `v${v}`).join(", ")})`
+          : `v${d.version}`;
+        const chips = (d.entries || []).map(([wt, ver, start, end]) => {
+          const color = wtMap[wt]?.color || "#38bdf8";
+          const label = wtMap[wt]?.label || wt;
+          return `<span class="time-chip"><span class="swatch" style="background:${esc(color)};margin-right:0"></span><strong>${esc(label)}</strong> <small style="color:var(--muted)">(${esc(wt)} v${esc(ver)})</small> ${String(start).padStart(2, "0")}:00&ndash;${String(end).padStart(2, "0")}:00</span>`;
+        }).join("");
+
+        const streamVerify = lastVerifyState.daysByUser[d.user];
+        const entriesVerify = lastVerifyState.streamEntries[streamIdKey("days", d.user)];
+        const dayVersions = new Set(Array.isArray(d.versions_for_day) ? d.versions_for_day.map(Number) : [Number(d.version)]);
+        const streamTamperedVersions = parseTamperedVersions(streamVerify?.tamper_reasons);
+
+        const dayTamperedEntries = Array.isArray(entriesVerify)
+          ? entriesVerify.filter(item => item.status === "tampered" && dayVersions.has(Number(item.entry?.version)))
+          : [];
+        const olderTamperedVers = Array.from(dayVersions)
+          .filter(v => v !== Number(d.version) && streamTamperedVersions.has(v))
+          .sort((a, b) => a - b);
+        const hasHistoryTamper = d.status !== "tampered" && (
+          dayTamperedEntries.some(item => Number(item.entry?.version) !== Number(d.version))
+          || olderTamperedVers.length > 0
+        );
+        const hasStreamTamper = d.status !== "tampered" && !hasHistoryTamper && streamVerify?.status === "tampered";
+
+        let cardClass = d.status;
+        let badgeClass = d.status;
+        let badgeLabel = d.status;
+        let tamperCallout = "";
+
+        if (d.status === "tampered") {
+          cardClass = "tampered";
+          badgeClass = "tampered";
+          badgeLabel = "tampered";
+          if ((d.tamper_reasons || []).length) {
+            tamperCallout = `<div class="callout-halt"><strong>TAMPERED (latest v${esc(d.version)}):</strong> ${esc(d.tamper_reasons.join(", "))}</div>`;
+          }
+        } else if (hasHistoryTamper) {
+          cardClass = "tampered";
+          badgeClass = "tampered";
+          badgeLabel = "history tampered";
+          const detailParts = dayTamperedEntries.length > 0
+            ? dayTamperedEntries.map(item => `v${item.entry?.version ?? "?"}: ${(item.tamper_reasons || []).join(", ")}`)
+            : olderTamperedVers.map(v => `v${v}`);
+          tamperCallout = `<div class="callout-halt"><strong>HISTORY TAMPERED on ${esc(shortDate)}:</strong> ${esc(detailParts.join(" | "))}</div>`;
+        } else if (hasStreamTamper) {
+          cardClass = "tampered";
+          badgeClass = "tampered";
+          badgeLabel = "stream tampered";
+          const rs = (streamVerify?.tamper_reasons || []).join(", ");
+          tamperCallout = `<div class="callout-halt"><strong>STREAM TAMPERED (<code>verified_days/${esc(d.user)}</code>):</strong> ${esc(rs || "another version failed verification")}. Click <em>Inspect Chain (/verify)</em> to see exact versions.</div>`;
+        }
+
+        const fbKey = `days/${d.user}`;
+        return `
+          <div class="card ${esc(cardClass)}">
+            <div class="panel-head">
+              <span>
+                <strong>${esc(d.user)}</strong> &bull; <strong>${esc(shortDate)}</strong>
+                <span class="badge ledger">${esc(d.total_hours)}h</span>
+                <span class="badge attest">${esc(revText)}</span>
+              </span>
+              <span class="badge ${esc(badgeClass)}">${esc(badgeLabel)}</span>
+            </div>
+            <div class="time-chip-row">${chips}</div>
+            ${tamperCallout}
+            <pre>date: ${esc(isoDate)} | mongo _id: ${esc(d.mongo_id || "(memory)")}
 actor: ${esc(d.actor)} | notes: ${esc(d.notes)}
 entry_hash: ${esc(d.entry_hash)}</pre>
-                <div class="actions">
-                  <button class="ghost" onclick="safeReadStream('days','${esc(d.user)}')">Safe Read (get_latest)</button>
-                </div>
+            <div class="actions">
+              <button class="ghost" data-route="days" data-key="${esc(d.user)}" onclick="safeReadStream(this.dataset.route, this.dataset.key)">Safe Read (get_latest)</button>
+              <button class="ghost" data-route="days" data-key="${esc(d.user)}" onclick="safeReadHistory(this.dataset.route, this.dataset.key)">Safe Read History</button>
+              <button class="warn" data-route="days" data-key="${esc(d.user)}" onclick="inspectStreamChain(this.dataset.route, this.dataset.key)">Inspect Chain (/verify)</button>
+            </div>
+            ${renderInlineCallout(fbKey)}
+          </div>
+        `;
+      });
+
+      const missingTamperedCards = Object.entries(lastVerifyState.daysByUser)
+        .filter(([user, summary]) => summary?.status === "tampered" && !renderedUsers.has(user))
+        .map(([user, summary]) => {
+          const rs = (summary.tamper_reasons || []).join(", ");
+          const fbKey = `days/${user}`;
+          return `
+            <div class="card tampered">
+              <div class="panel-head">
+                <span><strong>${esc(user)}</strong> &bull; <span class="sub">stream missing from condensed view</span></span>
+                <span class="badge tampered">tampered</span>
               </div>
-            `;
-          }).join("");
+              <div class="callout-halt"><strong>ROLLBACK / MISSING STREAM:</strong> ${esc(rs || "known stream no longer present in database")}</div>
+              <div class="actions">
+                <button class="ghost" data-route="days" data-key="${esc(user)}" onclick="safeReadStream(this.dataset.route, this.dataset.key)">Safe Read (get_latest)</button>
+                <button class="ghost" data-route="days" data-key="${esc(user)}" onclick="safeReadHistory(this.dataset.route, this.dataset.key)">Safe Read History</button>
+                <button class="warn" data-route="days" data-key="${esc(user)}" onclick="inspectStreamChain(this.dataset.route, this.dataset.key)">Inspect Chain (/verify)</button>
+              </div>
+              ${renderInlineCallout(fbKey)}
+            </div>
+          `;
+        });
+
+      const allCards = [...dayCards, ...missingTamperedCards];
+      document.getElementById("daysList").innerHTML = allCards.length === 0
+        ? `<div class="card"><pre>No verified days yet. Log a day above.</pre></div>`
+        : allCards.join("");
     }
 
     async function refreshAll() {
