@@ -1,6 +1,6 @@
 # Hardening `dapr-ledger` on Azure Container Apps (without Easy Auth)
 
-This guide shows how to harden `dapr-ledger-checkpoint` and its companion backend services on **Azure Container Apps (ACA) without Easy Auth**. It covers network isolation, where TLS terminates, how two separate trust planes safely share a single container port (`8000`), what every token and identity does, and why `ca-nginx` must not run a Dapr sidecar.
+This guide shows how to harden `dapr-ledger-checkpoint` and its companion backend services on **Azure Container Apps (ACA) without Easy Auth**. It covers network isolation, where TLS terminates, how two separate trust planes safely share a single container port (`8000`), what every token and identity does, why `ca-nginx` must not run a Dapr sidecar, and how to adapt the same pattern to a **private Hub & Spoke VNet** where a central hub team controls DNS.
 
 ## Overview and design principle
 
@@ -100,6 +100,68 @@ mount_dapr_pubsub(
 )
 ```
 
+## Private Hub & Spoke deployment (central hub DNS)
+
+This repository deploys an **external** ACA environment by default (`terraform/cae/main.tf`). In an enterprise Hub & Spoke landing zone, you typically deploy the ACA environment as **internal** (`internal_load_balancer_enabled = true`). Azure then assigns:
+
+- A private static Internal Load Balancer (ILB) IP in the ACA infrastructure subnet (`azurerm_container_app_environment.this.static_ip_address`).
+- A default domain `<env-unique-id>.<region>.azurecontainerapps.io` that is **not** published in public DNS:
+  - `external_enabled = true` apps (e.g., `ca-nginx`): `<app>.<env-domain>`
+  - `external_enabled = false` apps (e.g., `ca-checkpoint-receiver`): `<app>.internal.<env-domain>`
+
+When a central hub team owns Azure Private DNS Zones and VNet links, split the boundary at `ca-nginx` so the hub team handles **one DNS ticket, once**.
+
+### 1. Outside callers → `ca-nginx` (the only hub-team touchpoint)
+
+Keep `ca-nginx` as the single fan-in gateway (`external_enabled = true` inside the internal ACA environment):
+
+- Bind **one corporate custom hostname** (e.g., `ledger.internal.corp.com`) with a certificate from your corporate PKI or Key Vault to `ca-nginx`.
+- Request **one `A` record** in the existing corporate DNS zone:
+
+  ```text
+  ledger.internal.corp.com  A  <aca-static-ip>
+  ```
+
+- **Why hub teams accept this:** You avoid asking for a throwaway Private DNS Zone per random `<env-unique-id>.<region>.azurecontainerapps.io` (and its VNet links). Adding, renaming, or retiring backend Container Apps behind `ca-nginx` never requires another DNS ticket.
+- **Optional zero-DNS variant (Hub Application Gateway / WAF):** If the hub already places Application Gateway in front of spokes, point its backend pool at `<aca-static-ip>` with a host override of `ledger.internal.corp.com`. Even an ACA environment rebuild that assigns a new ILB IP requires no DNS change.
+- **Fallback (direct backend access from outside the ACA env):** Only ask the hub team for a dedicated Private DNS Zone for `<env-domain>` (with `*` and `*.internal` `A` records pointing to `<aca-static-ip>`, plus hub/spoke VNet links) if callers *outside* the ACA environment must reach multiple backend apps directly without going through `ca-nginx`.
+
+### 2. Inside the ACA environment (`ca-nginx` → internal backends: zero hub DNS tickets)
+
+Because `ca-nginx` and the backend Container Apps live in the **same** ACA environment, the hub team never needs to register `*.internal.<env-domain>`. You have two options:
+
+1. **Static ILB IP + SNI + `Host` (most resilient against custom hub DNS):**  
+   In an **internal** ACA environment (`internal_load_balancer_enabled = true`), `static_ip_address` is the single Internal Load Balancer. `ca-nginx` can bypass DNS entirely and connect directly to `https://<aca-static-ip>:443` while setting SNI and `Host` to the backend's internal FQDN:
+
+   ```nginx
+   proxy_pass https://<aca-static-ip>:443;
+   proxy_http_version 1.1;
+   proxy_ssl_server_name on;
+   proxy_ssl_name <ca-checkpoint-receiver-internal-fqdn>;
+   proxy_ssl_verify on;
+   proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+   proxy_ssl_verify_depth 2;
+   proxy_set_header Host <ca-checkpoint-receiver-internal-fqdn>;
+   ```
+
+   ACA Internal Envoy routes by SNI + `Host` and presents its wildcard certificate for `<env-domain>`, so full TLS verification passes with zero hub DNS records.
+
+   > **Two critical catches:**
+   > - **`proxy_ssl_trusted_certificate` is mandatory:** Nginx does **not** load the OS CA trust store automatically. Setting `proxy_ssl_verify on;` without `proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;` fails at startup (and ensure the `ca-certificates` package is installed in the nginx image).
+   > - **Internal ACA only:** Do **not** use `static_ip_address` on an **external/public** ACA environment (such as this repo's default Terraform). On an external environment, `static_ip_address` points to **External Envoy**, which returns **`404`** for `.internal.` `Host` headers. Use the CoreDNS `resolver __DNS_RESOLVER__` pattern below for external ACA.
+
+2. **ACA built-in CoreDNS (`resolver __DNS_RESOLVER__` from `/etc/resolv.conf`):**  
+   Even without a Private DNS Zone, ACA's in-cluster CoreDNS resolves `<app>.internal.<env-domain>` for traffic originating inside the same environment. Prefer option 1 (static ILB IP) only when strict hub custom-DNS policies interfere with `.azurecontainerapps.io` resolution.
+
+> **Avoid the `http://<app-name>` short-name shortcut in hardened deployments:**  
+> While ACA CoreDNS resolves `http://ca-checkpoint-receiver` without TLS config, it requires `allow_insecure_connections = true` (or redirects to HTTPS). Keep HTTPS + SNI + `proxy_ssl_verify on` to preserve end-to-end TLS inside the environment.
+
+### 3. Other Hub & Spoke dependencies
+
+- **Dapr pub/sub (Plane 2):** Needs **zero** ACA DNS records—`daprd` communicates outbound to the broker (Service Bus) and over pod loopback (`127.0.0.1:8000`).
+- **PaaS Private Endpoints (Key Vault, WORM Blob Storage, Service Bus, ACR):** In Hub & Spoke landing zones, the hub typically owns the `privatelink.*` Private DNS Zones centrally (often auto-registered via Azure Policy), so spoke Private Endpoints reuse existing zones with no extra DNS tickets.
+- **Entra ID egress:** Even in a private ACA environment, user browsers need access to `login.microsoftonline.com` for PKCE sign-in, and backend pods (`ca-checkpoint-receiver`, `ca-time-tracker`) need outbound HTTPS egress (via hub firewall/NAT) to `login.microsoftonline.com` to fetch Entra JWKS signing keys.
+
 ## Hardening configuration checklist
 
 ### 1. ACA / Terraform settings
@@ -135,7 +197,7 @@ mount_dapr_pubsub(
 
 ### 2. `nginx.aca.conf` reference snippet
 
-Use explicit `location` blocks (never wildcard-proxy `/dapr/` or `/events/`), set TLS SNI + the backend's internal FQDN as `Host`, strip spoofable headers, and use a dynamic DNS `resolver` with a variable in `proxy_pass` so nginx refreshes ACA internal IPs:
+**External ACA (default in this repo):** Use explicit `location` blocks (never wildcard-proxy `/dapr/` or `/events/`), set TLS SNI + the backend's internal FQDN as `Host`, strip spoofable headers, and use a dynamic DNS `resolver` with a variable in `proxy_pass` so nginx refreshes ACA internal IPs:
 
 ```nginx
 # Use the container's /etc/resolv.conf CoreDNS IP (substituted at startup) with a short TTL.
@@ -178,6 +240,19 @@ server {
 }
 ```
 
+> **Internal ACA (Private Hub & Spoke) override:** When `internal_load_balancer_enabled = true`, you can bypass DNS inside `ca-nginx` by pointing `proxy_pass` at the static ILB IP (`static_ip_address`) with explicit SNI, `Host`, and CA bundle verification (remove `resolver __DNS_RESOLVER__` if all upstreams use static IPs):
+>
+> ```nginx
+> proxy_pass https://<aca-static-ip>:443;
+> proxy_http_version 1.1;
+> proxy_ssl_server_name on;
+> proxy_ssl_name <ca-checkpoint-receiver-internal-fqdn>;
+> proxy_ssl_verify on;
+> proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+> proxy_ssl_verify_depth 2;
+> proxy_set_header Host <ca-checkpoint-receiver-internal-fqdn>;
+> ```
+>
 > **Note:** Replace `<ca-checkpoint-receiver-internal-fqdn>` with the exact `latest_revision_fqdn` / internal FQDN from Terraform. Forwarding nginx's external hostname in `Host` makes ACA Internal Envoy return `404`.
 >
 > **Note:** The diagram links (`images/22-aca-macro-topology.svg`, `images/23-aca-micro-single-port.svg`, `images/24-aca-nginx-dapr-antipattern.svg`) are not committed in this repository's `docs/` directory.
@@ -191,3 +266,4 @@ Run these checks after each deployment:
 3. **Internal Envoy blocks unauthenticated Dapr routes**: From inside the VNet/environment (without `dapr-api-token`), `GET https://<receiver-internal-fqdn>/dapr/subscribe` and `POST https://<receiver-internal-fqdn>/events/ledger-entries` return **`401 Unauthorized`**.
 4. **Read APIs enforce Entra JWT + role**: Calling `GET https://<nginx-fqdn>/api/checkpoint/checkpoints` without a Bearer token returns `401`; with a valid token lacking `READ_ROLE` returns `403`; with `READ_ROLE` returns `200`.
 5. **Dapr pub/sub works end-to-end**: Append an **Entry** from a producer (e.g. `ca-time-tracker`) and confirm `dapr_ledger_checkpoints_written_total` increments on `GET /metrics/prometheus` with zero `401` errors in `daprd` logs.
+6. **Private Hub & Spoke only**: Run steps 2–4 from inside the VNet or over VPN/ExpressRoute against your custom hostname (e.g. `https://ledger.internal.corp.com`), and confirm `ca-nginx` logs show clean TLS handshakes to `<aca-static-ip>:443` with `proxy_ssl_verify on` and zero `404`/`502` upstream errors.
