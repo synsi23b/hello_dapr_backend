@@ -138,8 +138,9 @@ mount_dapr_pubsub(
 Use explicit `location` blocks (never wildcard-proxy `/dapr/` or `/events/`), set TLS SNI + the backend's internal FQDN as `Host`, strip spoofable headers, and use a dynamic DNS `resolver` with a variable in `proxy_pass` so nginx refreshes ACA internal IPs:
 
 ```nginx
-# Use Azure / container DNS with a short TTL so internal ACA FQDN IPs stay fresh.
-resolver 168.63.129.16 valid=30s ipv6=off;
+# Use the container's /etc/resolv.conf CoreDNS IP (substituted at startup) with a short TTL.
+# On Consumption ACA, do NOT hardcode 168.63.129.16: it resolves .internal. FQDNs to External Envoy (404) instead of Internal Envoy.
+resolver __DNS_RESOLVER__ valid=30s ipv6=off;
 
 server {
     # Matches nginx/Dockerfile (EXPOSE 80) and terraform/apps/main.tf (target_port = 80).
